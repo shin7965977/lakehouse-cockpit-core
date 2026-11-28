@@ -1,237 +1,376 @@
-# AI Analytics Governance Workbench (`lakehouse-cockpit-core`)
+# AI Analytics Workbench
+
+### An Analytics Requirements & Governance Copilot
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg?logo=python)](pyproject.toml)
 [![dbt Core](https://img.shields.io/badge/Data%20Foundation-dbt%20Core%20%2B%20Neon%20PostgreSQL-FF694B)](examples/jaffle_dbt)
-[![SQLGlot AST](https://img.shields.io/badge/Guardrails-SQLGlot%20AST-2563EB)](services/sql_validator.py)
-[![Langfuse v5](https://img.shields.io/badge/LLM%20Observability-Langfuse%20v5%20OTel-0F172A)](services/langfuse_tracer.py)
+[![SQLGlot AST](https://img.shields.io/badge/SQL%20Guardrails-SQLGlot%20AST-2563EB)](services/sql_validator.py)
+[![Langfuse](https://img.shields.io/badge/LLM%20Observability-Langfuse-0F172A)](services/langfuse_tracer.py)
 [![Elementary](https://img.shields.io/badge/Data%20Observability-Elementary-10B981)](https://shin7965977.github.io/lakehouse-cockpit-core/elementary_report.html)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **An AI Analytics Governance Control Plane that bridges ad-hoc LLM exploration and production Analytics Engineering.**  
-> Instead of building yet another Text-to-SQL chatbot, this workbench enforces deterministic SQL guardrails, promotes validated explorations into enforced dbt Data Contracts and BI-agnostic semantic models via atomic Draft PRs, and pairs Data Observability (Elementary + dbt Docs) with LLM Observability (Langfuse v5).
+> **Turn ambiguous business questions into validated, reviewable, and reusable analytics changes—not just one-off SQL answers.**
 
-**Live Interactive Demo & Observability Artifacts:**
-- [Live AI Analytics Governance Workbench (Streamlit Cloud)](https://hsedemo.streamlit.app/)
-- [Official Elementary Data Observability Report UI (GitHub Pages)](https://shin7965977.github.io/lakehouse-cockpit-core/elementary_report.html)
-- [Official dbt Docs & Lineage DAG (GitHub Pages)](https://shin7965977.github.io/lakehouse-cockpit-core/dbt_docs_static.html)
+AI Analytics Workbench connects **business exploration** with **Analytics Engineering delivery**. It helps teams clarify business intent, identify gaps against existing dbt models and metrics, validate exploratory SQL, and prepare governed analytics asset proposals for human review.
+
+**We do not replace dbt, BI platforms, catalogs, or observability tools. We bridge the business-to-engineering handoff between them.**
+
+**Core workflow:** `Consult → Confirm Intent → Detect Gaps → Validate → Propose Assets → AE Review`
+
+### Explore the project
+
+- **[Live interactive Workbench (Streamlit Cloud)](https://hsedemo.streamlit.app/)**
+- [Elementary data observability report](https://shin7965977.github.io/lakehouse-cockpit-core/elementary_report.html)
+- [dbt Docs & lineage DAG](https://shin7965977.github.io/lakehouse-cockpit-core/dbt_docs_static.html)
+
+> **Project scope:** This repository demonstrates an AI Analytics Engineering control plane and a Neon PostgreSQL + dbt reference environment. Features labeled **Implemented** have repository implementations; live external services and production integrations require separate configuration and verification. The release orchestrator currently prepares **auditable Draft PR bundles**; it does **not** create a remote GitHub PR automatically in the reviewed branch.
 
 ---
 
 ## Table of contents
 
-- [1. The business problem](#1-the-business-problem)
-- [2. Strategic scope: what we build vs. what we do not reinvent](#2-strategic-scope-what-we-build-vs-what-we-do-not-reinvent)
-- [3. System architecture](#3-system-architecture)
-- [4. End-to-end walkthrough (Tab 1 to Tab 6)](#4-end-to-end-walkthrough-tab-1-to-tab-6)
-- [5. Quick start and automated verification](#5-quick-start-and-automated-verification)
-- [6. Future work and enterprise roadmap](#6-future-work-and-enterprise-roadmap)
+1. [The business problem](#1-the-business-problem)
+2. [What makes the Workbench different](#2-what-makes-the-workbench-different)
+3. [End-to-end workflow and example](#3-end-to-end-workflow-and-example)
+4. [Architecture and trust boundaries](#4-architecture-and-trust-boundaries)
+5. [Live demo and technical evidence](#5-live-demo-and-technical-evidence)
+6. [Integrations, not reinventions](#6-integrations-not-reinventions)
+7. [Implementation status and limitations](#7-implementation-status-and-limitations)
+8. [Quick start and verification](#8-quick-start-and-verification)
+9. [Roadmap](#9-roadmap)
 
 ---
 
 ## 1. The business problem
 
-Most enterprise "Chat with your Data" / Text-to-SQL pilots fail when moving from prototype to production—not because LLMs cannot write SQL, but because **three governance gaps destroy executive trust**:
+### From AI exploration to trusted analytics delivery
 
-1. **Unreliable data foundations ("Garbage In, Confident Answers Out")**:
-   - Naive overwrites (SCD Type 1) retroactively rewrite historical revenue when a customer upgrades tier.
-   - Upstream dirty rows (duplicate primary keys, negative amounts, null foreign keys) silently corrupt Gold tables or get masked by unauthorized `ROW_NUMBER() = 1` hacks.
-   - Schema contracts alone pass 100% even when an engineer accidentally removes `WHERE status = 'Completed'`, silently inflating revenue by +25% (Semantic Drift).
-2. **Silent mathematical and security failures in LLM-generated SQL**:
-   - Prompting alone cannot guarantee safety. LLMs routinely generate 1:N join fanouts (`fct_orders JOIN fct_order_items` inflating `SUM(order_total)`), average-of-averages distortions (`AVG(average_order_value)` overstating basket size by 10%–24%), missing primary keys (merging same-name customers), or dialect errors (`ROUND(double precision, 2)` in PostgreSQL).
-3. **One-off SQL sprawl instead of governed data assets**:
-   - Standard Text-to-SQL tools stop once a table is printed in chat. Validated business definitions stay trapped in chat history, creating metric fragmentation instead of graduating into version-controlled dbt models, enforced contracts, and BI semantic layers.
+Organizations already use mature tools for SQL generation, transformation, BI, semantic modeling, and observability. However, many data teams still spend significant effort translating exploratory business questions into **agreed definitions and maintainable analytics changes**.
 
----
+Three related handoff problems motivate this project:
 
-## 2. Strategic scope: what we build vs. what we do not reinvent
+**1. Exploration-to-asset handoff.** Exploratory conversations and one-off SQL may uncover a valuable metric, but teams must still decide whether to reuse an existing asset, extend a model, or propose a new data product. That decision and its context can be lost across chat threads, tickets, and code reviews.
 
-A core architectural principle of this project is **vendor-agnostic composability**: adopt best-in-class open-source and commercial tools for solved problems, and focus engineering effort strictly on the **missing governance control plane** between them.
+**2. Business-to-engineering alignment.** Business users describe outcomes; Analytics Engineers need precise definitions of metric basis, grain, filters, comparison periods, and join relationships. Unresolved ambiguity can produce apparently valid but misleading results.
 
-### What we focus on (the missing governance gap)
+**3. Validation of analytics changes.** Syntax-valid SQL does not guarantee correct business semantics or safe downstream changes. Proposals should be checked against metadata, data quality evidence, known aggregation risks, and existing review processes before adoption.
 
-| Control Plane Capability | Why It Matters | Implementation |
-|---|---|---|
-| **Deterministic SQLGlot AST Guardrails** | Enforces read-only `SELECT`, catalog allowlist, 1:N join fanout blocking (`JOIN_FANOUT_RISK`), and average-of-averages detection (`AVERAGE_OF_AVERAGES_RISK`) deterministically before any query touches the warehouse. | [`services/sql_validator.py`](services/sql_validator.py) |
-| **Mandatory Validate-Confirm-Execute Gate** | Single-click mandatory AST validation + canonical SHA-256 `spec_hash` sign-off + PostgreSQL `SET TRANSACTION READ ONLY` execution, paired with Bounded Auto-Repair (max 2 attempts + SQL Diff). | [`services/sql_repair.py`](services/sql_repair.py), [`services/query_spec.py`](services/query_spec.py) |
-| **7-State Semantic Gap Classification** | Classifies every question against the dbt catalog (`REUSE_EXISTING`, `NEW_SEMANTIC_METRIC`, `NEW_DBT_MODEL`, `TRANSFORMATION_GAP`, `SOURCE_GAP`, `SEMANTIC_AMBIGUITY`, `ACCESS_BLOCKED`)—forcing honest abstention instead of hallucinated tables. | [`services/semantic_gap_detector.py`](services/semantic_gap_detector.py) |
-| **Automated Asset Promotion (Explore → PR)** | Converts validated exploration SQL (including complex window functions and ratios) via SQLGlot AST into pretty-printed dbt Gold SQL (`{{ ref(...) }}`), enforced `schema.yml` (`contract.enforced: true`, PostgreSQL `Decimal` → `numeric` inference), BI-agnostic semantic output, and an atomic Draft PR (or allowlisted `dlt` ingestion scaffold on `SOURCE_GAP`). | [`services/dbt_asset_builder.py`](services/dbt_asset_builder.py), [`services/release_orchestrator.py`](services/release_orchestrator.py), [`services/source_ingestion.py`](services/source_ingestion.py) |
-| **SRE-Grade LLM Resilience & Programmatic Eval** | Automatic `503 / 429` failover chain (`gemini-3.8-flash` → `3.7` → `3.6` → `3.5` → `3.5-flash-lite`) with PII-redacted Langfuse v5 OTel tracing and automatic zero-token scores (`sql_first_pass_ok`, `ast_gate_status`, `auto_repair_attempts`). | [`services/duckdb_executor.py`](services/duckdb_executor.py), [`services/langfuse_tracer.py`](services/langfuse_tracer.py) |
-
-### What we deliberately do NOT build (adopt best-in-class tools)
-
-| Solved Problem | Best-in-Class Tools | How This Workbench Integrates |
-|---|---|---|
-| **ETL transformations, SCD2 & audit quarantine** | **dbt Core** (`dbt snapshot`, `dbt test --store-failures`, Data Contracts), SQLMesh | Runs real `dbtRunner` against Neon PostgreSQL (`examples/jaffle_dbt`); zero custom ETL engine. |
-| **Data observability UI** | **Elementary**, Monte Carlo, Soda | Generates and embeds the official Elementary React UI via GitHub Pages. |
-| **LLM tracing & cost dashboard** | **Langfuse**, Arize Phoenix, LangSmith | Instruments directly with Langfuse v5 OTel SDK (`start_as_current_observation`, `score_current_trace`). |
-| **General-purpose Text-to-SQL engine** | **Snowflake Cortex Analyst**, **Databricks Genie**, **Wren AI** | Keeps SQL drafting behind a pluggable service boundary (`services/consultant_service.py`) so enterprise engines can swap in without changing downstream guardrails or PR workflows. |
-| **BI visualization & self-serve dashboards** | **Lightdash**, Power BI, Looker, Metabase | Emits decoupled semantic definitions (Lightdash YAML example today; `.tmdl` / `.lkml` adaptable). |
-| **Data ingestion connectors** | **dlt**, Airbyte, Fivetran | Generates allowlisted declarative `dlt` scaffolds instead of maintaining custom scrapers. |
-| **Enterprise multi-BI asset catalog** | **dbt `manifest.json`**, **OpenMetadata**, **DataHub** | Relies on native dbt `manifest.json` after PR merge; avoids reinventing a custom BI Asset Manifest UI. |
+**Product opportunity:** Make the *decision and handoff workflow* explicit, auditable, and connected to existing engineering tools.
 
 ---
 
-## 3. System architecture
+## 2. What makes the Workbench different
+
+The differentiator is **not** any single SQL parser, LLM, or code generator. It is the combined workflow from business intent to an engineering-reviewable proposal.
+
+### 2.1 Business-confirmed analytics requirements
+
+**From ambiguous conversations to explicit, reviewable intent.**
+
+- Conduct business-oriented exploratory conversations, with evidence-backed query proposals when appropriate.
+- Clarify metric basis, grain, timeframe, dimensions, filters, and assumptions.
+- Capture structured analytical intent with Pydantic and versioned `QuerySpec`.
+- Invalidate prior confirmation when a canonical specification changes (`spec_hash`).
+- Keep human confirmation separate from automatic SQL drafting or evaluation.
+
+**Deliverable:** A traceable analytical requirement that can guide downstream engineering work—not merely a conversational answer.
+
+**Core implementation:** [`services/consultant_service.py`](services/consultant_service.py), [`services/intent_clarifier.py`](services/intent_clarifier.py), [`services/query_spec.py`](services/query_spec.py).
+
+### 2.2 Semantic gap detection and change decisions
+
+**Decide what to reuse, extend, or build before creating another metric.**
+
+- Compare user intent and candidate SQL against an existing dbt-derived catalog and certified metric metadata.
+- Distinguish reuse, new metrics, new models, transformation gaps, missing sources, semantic ambiguity, and access restrictions.
+- Surface structured reasons rather than inventing missing tables or definitions.
+- Produce candidates for semantic promotion from recurring unresolved questions.
+
+**Deliverable:** An explainable **reuse / clarify / propose-change / block** decision.
+
+**Core implementation:** [`services/semantic_gap_detector.py`](services/semantic_gap_detector.py), [`services/dbt_catalog.py`](services/dbt_catalog.py), [`services/semantic_promotion.py`](services/semantic_promotion.py).
+
+> The current promotion engine proposes candidates from recorded gap events. Full downstream change-impact analysis and automated semantic certification are future work.
+
+### 2.3 Governed exploration-to-asset proposals
+
+**Turn a validated exploration into reviewable Analytics Engineering artifacts.**
+
+- Apply AST-based SQL policy validation and escalate unsupported complexity for AE review.
+- Support bounded SQL repair followed by revalidation and renewed confirmation.
+- Generate candidate dbt Gold models, enforced `schema.yml` contracts, and Lightdash-compatible semantic YAML.
+- Run isolated validation checks, including nullability and grain uniqueness where applicable.
+- Assemble an auditable change bundle with review context and rollback guidance.
+
+**Deliverable:** A proposed analytics change supported by artifacts and validation evidence; **not** an unreviewed production deployment.
+
+**Core implementation:** [`services/sql_validator.py`](services/sql_validator.py), [`services/sql_repair.py`](services/sql_repair.py), [`services/dbt_asset_builder.py`](services/dbt_asset_builder.py), [`services/dbt_validator.py`](services/dbt_validator.py), [`services/release_orchestrator.py`](services/release_orchestrator.py).
+
+### Design principles
+
+1. **Confirm business meaning before formal promotion.** Metric definitions and assumptions should be explicit.
+2. **Use deterministic checks where possible.** LLM outputs are proposals, not proofs of correctness.
+3. **Escalate ambiguity.** Unsupported or risky operations should require review rather than silent fallback.
+4. **Humans approve governed changes.** Business and engineering accountability remain visible.
+5. **Integrate established tools.** Avoid replacing warehouse, transformation, BI, or observability platforms.
+
+---
+
+## 3. End-to-end workflow and example
 
 ```mermaid
 flowchart TD
-    subgraph Foundation["1. Data Foundation Plane (Neon PostgreSQL + Real dbt Core)"]
-        RAW["Raw ERP / E-Commerce Tables"] --> SILVER["Silver Views (stg_orders, stg_customers)"]
-        SILVER --> SNAP["dbt snapshot (SCD Type 2)"]
-        SILVER --> CAND["WAP Candidate Table + dbt test --store-failures"]
-        CAND -->|"All Tests Pass"| GOLD["Gold Marts (fct_orders_dbt, mart_customer_value, mart_scd_comparison)"]
-        CAND -->|"Tests Fail"| AUDIT["Native Quarantine (dbt_test__audit.* + LKG Preserved)"]
-    end
-
-    subgraph ControlPlane["2. AI Exploration & Deterministic Guardrail Plane"]
-        USER["Business Stakeholder Question"] --> CONSULT["2-Step Evidence Consultant<br/>(Gemini 3.8 -> 3.5-lite Failover)"]
-        GOLD -->|"Read-Only Evidence"| CONSULT
-        CONSULT --> DRAFT["Candidate Governed Query (v1 -> v2)<br/>Single Grain + Weighted Ratios + Assumptions"]
-        DRAFT --> GATE["Mandatory SQLGlot AST Security Gate<br/>(Read-Only, Allowlist, 1:N Fanout, Avg-of-Avg)"]
-        GATE -->|"Blocked / Error"| REPAIR["Bounded Auto-Repair (Max 2 Attempts + SQL Diff)"]
-        REPAIR --> GATE
-        GATE -->|"Verified + spec_hash Signed"| SANDBOX["Neon READ ONLY Sandbox Preview"]
-    end
-
-    subgraph Promotion["3. Asset Promotion & CI/CD Plane"]
-        SANDBOX --> GAP["7-State Semantic Gap Classifier"]
-        GAP -->|"NEW_SEMANTIC_METRIC / NEW_DBT_MODEL"| BUILD["dbt Asset Builder (SQLGlot AST)"]
-        BUILD --> ART["3 Standard Artifacts:<br/>1. dbt Model (.sql with ref)<br/>2. Enforced schema.yml<br/>3. BI Semantic YAML (Lightdash Example)"]
-        ART --> PR["Atomic Draft PR Bundle (AE + Owner Review)"]
-        GAP -->|"SOURCE_GAP"| DLT["Allowlisted dlt Ingestion Contract"]
-    end
-
-    subgraph Observability["4. Dual Observability Plane"]
-        GOLD -.->|"dbt + edr"| ELEM["Elementary UI & Official dbt Docs (GitHub Pages)"]
-        CONSULT -.->|"OTel + PII Redaction"| LF["Langfuse v5 Cloud (Traces, Tokens, Auto-Scores)"]
-        GATE -.-> LF
-        SANDBOX -.-> LF
-    end
+    A[Business question / AI consultation] --> B[Clarify and confirm analytical intent]
+    B --> C[Catalog-grounded semantic gap assessment]
+    C --> D{Existing certified asset sufficient?}
+    D -->|Yes| E[Reuse existing metric or model]
+    D -->|No / ambiguous| F[Clarify, block, or propose a change]
+    E --> G[QuerySpec + SQL policy validation]
+    F --> G
+    G --> H[Read-only preview / verified evidence]
+    H --> I{Reusable asset needed?}
+    I -->|No| J[Exploratory result with provenance]
+    I -->|Yes| K[dbt model + contract + semantic YAML proposal]
+    K --> L[Isolated checks + auditable review bundle]
+    L --> M[AE / business-owner review]
+    M --> N[Existing CI/CD and BI platform]
 ```
 
-### Repository layout
+### Illustrative business scenario
 
-| Path | Purpose |
+**Question (matches the 1-click preset in the live demo):** *“Across our customer tiers, which segment drives the most revenue, and does it come from bigger baskets or more frequent orders?”*
+
+| Step | Workbench role | Output |
+|---|---|---|
+| Consult | Run read-only evidence queries and explore revenue, basket size, and order frequency drivers | Data-backed findings, hypotheses, and source references |
+| Clarify | Confirm single grain (`customer_tier`), weighted basket-size basis, and explicit assumptions | Business intent specification |
+| Classify | Check for certified metrics and reusable models in the dbt catalog | Semantic gap decision (`NEW_SEMANTIC_METRIC`) |
+| Validate | Enforce read-only AST checks, flag average-of-averages or fanout risks, sign `spec_hash`, and preview in Neon | Reviewed `QuerySpec` and verified preview evidence |
+| Propose | Synthesize pretty-printed dbt Gold SQL (`{{ ref(...) }}`), enforced `schema.yml`, and Lightdash semantic YAML | Candidate SQL, contract, and BI YAML |
+| Review | Package artifacts, isolated checks, and rollback guidance for AE assessment | Auditable change bundle |
+
+*This scenario describes the intended integrated product workflow. It is not a claim that every step has been autonomously executed in a single production customer deployment.*
+
+---
+
+## 4. Architecture and trust boundaries
+
+```mermaid
+flowchart LR
+    U["Business user / AE"] --> UI["Workbench UI / host application"]
+    UI --> CP["AI Analytics Control Plane<br/>FastAPI + structured intent"]
+    CP --> CAT["dbt Catalog / Metric Metadata"]
+    CP --> VAL["QuerySpec + SQLGlot policy checks"]
+    VAL --> DP["Host-controlled Read-Only Data Plane"]
+    DP --> DB[("PostgreSQL / approved sandbox")]
+    CP --> BUILD["dbt + Contract + Lightdash proposal builder"]
+    BUILD --> REVIEW["Validation + Review Bundle"]
+    REVIEW -.-> GIT["Existing GitHub / CI/CD workflow"]
+    DB -.-> DQ["dbt Tests / Elementary"]
+    CP -.-> OBS["Langfuse traces / evaluation"]
+```
+
+### SQL governance and execution
+
+- **AST policy checks:** single-statement/read-only controls, catalog allowlisting, known join-fanout and aggregation-risk checks.
+- **Review escalation:** complex CTE/window/subquery cases may require AE review rather than automatic reconciliation.
+- **Specification integrity:** canonical SHA-256 `spec_hash` ties confirmation to analytical semantics.
+- **Bounded repair:** at most two repair attempts, followed by validation and re-confirmation.
+- **Read-only trust boundary:** in the host ERP integration, PostgreSQL execution occurs on the authenticated application side, under tenant-aware transaction controls. A standalone demo is **not** a substitute for production RBAC and RLS verification.
+
+These safeguards reduce risk. They do **not** prove the business correctness of arbitrary SQL or guarantee complete detection of every fanout, time-grain, or aggregation problem.
+
+### Reference data foundation
+
+The demonstration project uses **Neon PostgreSQL + real dbt Core** for:
+
+- Raw source tables and standardized staging models.
+- dbt snapshots for customer SCD Type 2 history.
+- Fact, dimension, and mart models with explicit grains.
+- dbt tests and stored-failure audit artifacts.
+- Illustrative candidate-versus-published validation and semantic drift checks.
+
+SCD2, quarantine, and data diffs are **reference patterns and validation evidence**, not proprietary infrastructure that this project attempts to reinvent.
+
+---
+
+## 5. Live demo and technical evidence
+
+### Demo links
+
+- [Streamlit Workbench](https://hsedemo.streamlit.app/)
+- [Elementary report](https://shin7965977.github.io/lakehouse-cockpit-core/elementary_report.html)
+- [dbt Docs and lineage](https://shin7965977.github.io/lakehouse-cockpit-core/dbt_docs_static.html)
+
+> Live service availability and credential-dependent features can change. The linked reports may represent published demonstration artifacts rather than live, continuously refreshed production telemetry.
+
+### Six-tab reference walkthrough
+
+| Tab | Demonstrates | Evidence / caveat |
+|---|---|---|
+| **1. Governance Timeline** | Prebuilt dbt/SCD2, quarantine, and semantic-drift scenarios | Day 0/5/10/15/20 reference snapshots; live re-runs require Neon/dbt configuration |
+| **2. Explore & Security Gate** | Evidence-based consultation, candidate SQL, AST checks, bounded repair, read-only preview | Exposes SQL and validation results rather than trusting the narrative alone |
+| **3. Build** | Candidate dbt SQL, enforced schema contract, isolated validation | Generated models require engineering review before adoption |
+| **4. BI Semantic Layer** | Lightdash-compatible YAML and adapter status | Other BI formats are architectural extension points, not implemented adapters |
+| **5. Review & Release** | Review bundle, semantic gap backlog, allowlisted source-ingestion proposal | Remote GitHub Draft PR automation is not implemented in the reviewed branch |
+| **6. Observability** | Published Elementary/dbt artifacts and read-only demonstration table exploration | Deployment and freshness depend on the configured environment |
+
+### Reference validation scenarios
+
+The Jaffle/Neon example illustrates why an AI analytics answer needs a sound data foundation:
+
+- **SCD Type 2:** customer tier changes are represented as historical versions so point-in-time analysis can preserve past attribution.
+- **Write–Audit–Publish / quarantine:** intentionally invalid records trigger test failures; candidate changes should not replace the last known good published model.
+- **Semantic drift:** removing a status filter can change a business KPI even when a schema contract still passes.
+
+These are demonstration scenarios. Inspect the underlying dbt models, test fixtures, and execution evidence before treating a numeric result as independently verified.
+
+### Code tour
+
+| Area | Code |
 |---|---|
-| [`examples/workbench_demo.py`](examples/workbench_demo.py) | Standalone 6-tab Streamlit Governance Workbench (deployed on Streamlit Cloud). |
-| [`examples/jaffle_dbt/`](examples/jaffle_dbt) | Authentic dbt Core project (`dbt_project.yml`, `packages.yml`, Silver/Staging/Gold models, SCD2 snapshot, `dbt_utils` + `elementary` tests). |
-| [`services/neon_demo_engine.py`](services/neon_demo_engine.py) | Live Neon PostgreSQL + `dbtRunner` lifecycle engine (Day 0 / 5 / 10 / 15 / 20) and Jaffle metadata catalog. |
-| [`services/consultant_service.py`](services/consultant_service.py) | Two-step evidence consultation, candidate SQL drafting, structured abstention, and AE modeling standards. |
-| [`services/sql_validator.py`](services/sql_validator.py) | SQLGlot AST validator (read-only, allowlist, tenant isolation, 1:N join fanout, average-of-averages, AST → `QuerySpec` reconciler). |
-| [`services/dbt_asset_builder.py`](services/dbt_asset_builder.py) | AST-driven synthesizer for pretty-printed dbt Gold SQL (`{{ ref(...) }}`), enforced `schema.yml`, and Lightdash Semantic YAML. |
-| [`services/langfuse_tracer.py`](services/langfuse_tracer.py) | Langfuse v5 OTel wrapper with recursive PII/secret redaction, nested spans, and programmatic trace scoring. |
-| [`scripts/e2e_workbench_walkthrough.py`](scripts/e2e_workbench_walkthrough.py) | Automated Tab 1 → Tab 6 end-to-end walkthrough and audit report generator. |
-| [`tests/test_workbench_demo_contracts.py`](tests/test_workbench_demo_contracts.py) | Zero-token AST attribute/signature contract suite and TDD regression tests. |
+| API control plane | [`api/app.py`](api/app.py) |
+| Business consultation | [`services/consultant_service.py`](services/consultant_service.py) |
+| Multi-turn intent clarification | [`services/intent_clarifier.py`](services/intent_clarifier.py) |
+| Semantic gap classification | [`services/semantic_gap_detector.py`](services/semantic_gap_detector.py) |
+| SQL safety and QuerySpec | [`services/sql_validator.py`](services/sql_validator.py), [`services/query_spec.py`](services/query_spec.py) |
+| Bounded SQL repair | [`services/sql_repair.py`](services/sql_repair.py) |
+| dbt/semantic asset building | [`services/dbt_asset_builder.py`](services/dbt_asset_builder.py) |
+| Asset validation and release bundles | [`services/dbt_validator.py`](services/dbt_validator.py), [`services/release_orchestrator.py`](services/release_orchestrator.py) |
+| Neon/dbt reference environment | [`services/neon_demo_engine.py`](services/neon_demo_engine.py), [`examples/jaffle_dbt/`](examples/jaffle_dbt/) |
+| Observability adapters | [`services/langfuse_tracer.py`](services/langfuse_tracer.py), [`integrations/langfuse_adapter.py`](integrations/langfuse_adapter.py), [`integrations/lightdash_adapter.py`](integrations/lightdash_adapter.py) |
+| Automated walkthrough | [`scripts/e2e_workbench_walkthrough.py`](scripts/e2e_workbench_walkthrough.py) |
 
 ---
 
-## 4. End-to-end walkthrough (Tab 1 to Tab 6)
+## 6. Integrations, not reinventions
 
-Below is how a complete governance lifecycle runs in the workbench (using the Jaffle Shop single-company e-commerce scenario on Neon PostgreSQL):
+| Concern | Adopted ecosystem | Current role in the Workbench |
+|---|---|---|
+| Transformations, contracts, history | **dbt Core**, SQLMesh | Real dbt reference implementation; SQLMesh is an alternative, not a current adapter |
+| Data quality / observability | **dbt tests**, Elementary | dbt execution and linked Elementary report artifacts |
+| LLM monitoring and evaluation | **Langfuse**, Phoenix, LangSmith | Langfuse integration; others are alternatives, not claimed integrations |
+| BI / metric consumption | **Lightdash**, Power BI, Looker, Metabase | Lightdash-compatible semantic output; other formats are future adapters |
+| Ingestion connectors | **dlt**, Airbyte, Fivetran | Allowlisted dlt proposal/scaffold; no general connector platform |
+| Metadata / lineage | **dbt artifacts**, OpenMetadata, DataHub | Current dbt catalog grounding; enterprise catalog synchronization is future work |
+| Code review / deployment | **GitHub**, existing CI/CD | Auditable release bundles; remote PR and deployment automation are future milestones |
 
-### Tab 1 — Governance Timeline (Prove the Data Foundation First)
-- Instant switching across pre-built real-dbt snapshots (**Day 0 → Day 5 → Day 10 → Day 15 → Day 20**), plus a **`▶ Live Re-run Day X on Neon`** button to execute `dbt build` / `dbt snapshot` / `dbt test --store-failures` live on demand.
-- **Day 10 (SCD Type 2)**: 15 Standard customers upgrade to VIP. `dbt snapshot` preserves historical point-in-time attribution, exposing how naive SCD Type 1 would distort H1 2025 revenue by `$7,474.50`.
-- **Day 15 (WAP Quarantine & LKG)**: 5 dirty rows (duplicate PKs, negative totals, null `customer_id`) fail `dbt test --store-failures`, auto-populate `dbt_dev_dbt_test__audit.*`, and preserve production Gold at its **Last-Known-Good** state (560 rows).
-- **Day 20 (CI Semantic Drift)**: Removing `WHERE status = 'Completed'` passes Schema Contract 10/10, but the CI Data Diff (+25% revenue drift) and GL reconciliation gate block the PR merge.
-
-### Tab 2 — Explore & Security Gate (Governed AI Consultation)
-1. **Ask a business question** (or click the unified preset):
-   > *"Across our customer tiers, which segment drives the most revenue, and does it come from bigger baskets or more frequent orders?"*
-2. **2-Step Evidence Consultation**: The consultant proposes 1 read-only evidence query against `mart_customer_value`, executes it on Neon, and synthesizes data-backed findings & hypotheses.
-3. **Draft Candidate Governed Query (v1 → v2)**: Converges the conversation into a single-grain, pretty-printed SQL query—automatically upgrading rough `AVG(average_order_value)` into weighted `SUM(total_revenue) / NULLIF(SUM(order_count), 0)` with PostgreSQL `ROUND(CAST(... AS DECIMAL), 2)` casting and explicit business assumptions.
-4. **Mandatory Security Gate**: Clicking **`🛡️ Validate, Confirm & Execute (Read-Only)`** runs SQLGlot AST validation (blocking writes, unlisted tables, 1:N fanout, or average-of-averages), signs the canonical `spec_hash`, executes inside Neon's `SET TRANSACTION READ ONLY` sandbox, and logs `sql_first_pass_ok` to Langfuse. If execution fails, **`🔧 Auto-Repair (Bounded)`** attempts up to 2 repairs with a line-by-line SQL Diff.
-5. **Catalog & Lineage**: Browse all governed Gold models via dropdown or open the full DAG directly in Official dbt Docs.
-
-### Tab 3 — Build (dbt + Enforced Data Contract)
-- One-click **`🚀 Promote to Build →`** carries the verified `QuerySpec`, `spec_hash`, and Neon preview into Tab 3.
-- Synthesizes two production-ready dbt files and runs isolated `not_null` + grain uniqueness checks:
-  - **`dbt Model (.sql)`**: Pretty-printed multi-line SQL with outer `ORDER BY` / `LIMIT` stripped and `FROM {{ ref('mart_customer_value') }}` wired for dbt lineage.
-  - **`Enforced Data Contract (schema.yml)`**: `contract: {enforced: true}` with all output columns, accurate PostgreSQL types (including `Decimal` → `numeric`), and primary key tests.
-
-### Tab 4 — BI Semantic Layer Adapter (BI-Agnostic · Lightdash Example)
-- Demonstrates live connection status to Lightdash Cloud (`DEPLOYED` / `STAGING_LOCAL_ONLY`) and previews the decoupled **`Generated Lightdash Semantic YAML`** (with pre-aggregated counts properly configured as `type: sum` and ratios as `type: average`).
-- The same builder pattern adapts to **Power BI (`.tmdl`)** or **Looker (`.lkml`)**, while asset registration is handled natively by dbt's `manifest.json` upon PR merge.
-
-### Tab 5 — Review & Release
-- **Atomic Draft PR Bundle**: Packages `.sql`, `_schema.yml`, and `_lightdash.yml` with isolated validation evidence and rollback steps into a single Draft PR (never auto-merges).
-- **Semantic Gap Backlog**: Tracks `NEW_SEMANTIC_METRIC` / `SOURCE_GAP` items from exploration.
-- **Missing Source `dlt` Proposal**: For `SOURCE_GAP` domains, validates connectors against an allowlist (`approved_local_csv` → declarative `dlt` scaffold; `unapproved_scraper` → Fail-Loud `BLOCKED`).
-
-### Tab 6 — Observability & Live dbt Tables
-- Embedded **Official Elementary UI**, **Official dbt Docs & Lineage DAG**, and a live read-only **Neon dbt Table Explorer** (`dbt_dev_dbt_gold`, `dbt_snapshots`, `dbt_dev_dbt_test__audit`).
+**Vendor-agnostic by design does not mean every vendor is currently supported.** Each integration requires its own adapter, tests, and version-compatibility guarantees.
 
 ---
 
-## 5. Quick start and automated verification
+## 7. Implementation status and limitations
+
+| Capability | Status in reviewed branch | Notes |
+|---|---|---|
+| Evidence-oriented business consultation | **Implemented** | Structured proposal/answer services |
+| Multi-turn intent clarification | **Implemented** | Pydantic-based intent and bounded clarification |
+| Seven-state semantic gap classification | **Implemented** | Uses dbt-derived metadata and heuristics |
+| Versioned QuerySpec and confirmation invalidation | **Implemented** | Canonical `spec_hash` |
+| SQLGlot policy validation | **Implemented** | Known risks checked; complex cases may escalate |
+| Bounded SQL auto-repair | **Implemented** | Revalidates repaired SQL |
+| dbt model and enforced contract generation | **Implemented** | Produces candidates for review |
+| Lightdash semantic YAML generation | **Implemented** | Not a full Power BI / Looker adapter |
+| Isolated asset validation | **Implemented** | Scope depends on inputs and environment |
+| Semantic promotion candidate generation | **Implemented** | Gap-log-driven proposals, not automatic certification |
+| Auditable Draft PR bundle | **Implemented** | `DRY_RUN_BUNDLE` behavior |
+| Remote GitHub Draft PR creation | **Planned** | Not yet implemented in `release_orchestrator.py` |
+| Complete downstream impact analysis | **Planned** | Requires richer lineage and regression evidence |
+| Multi-BI semantic publishing | **Planned** | Current implementation focuses on Lightdash YAML |
+| Production-grade RBAC / SSO / cross-tenant governance | **Planned / host-dependent** | Requires deployment-specific enforcement and tests |
+| Automatic production promotion | **Not enabled** | Human review is intentional |
+
+**Status legend:** “Implemented” means the reviewed code contains that behavior; core guardrails, contract builders, and UI bindings are verified by deterministic `pytest` unit/contract suites in this branch, while live external service integrations depend on runtime credentials.
+
+---
+
+## 8. Quick start and verification
 
 ### Prerequisites
 
 - Python 3.10+
-- A PostgreSQL database URL (Neon recommended) and a Google Gemini API key
-- Optional: Lightdash Cloud credentials and Langfuse Cloud keys
+- A PostgreSQL URL for the Neon-backed live demonstration, when needed
+- A Gemini API key for LLM-backed workflows
+- Optional Lightdash and Langfuse credentials
 
-### Configure environment variables
+### Configure a local `.env`
 
-Create a local `.env` file (never commit `.env` to Git):
+Never commit database passwords or API keys.
 
-```env
+```dotenv
 DATABASE_URL="postgresql://<user>:<password>@<neon-host>/neondb?sslmode=require"
 GEMINI_API_KEY="<your-gemini-api-key>"
 
-# Optional: Lightdash Cloud (Tab 4 & 5)
+# Optional Lightdash connection
 LIGHTDASH_URL="https://app.lightdash.cloud"
 LIGHTDASH_API_KEY="<your-lightdash-pat>"
 LIGHTDASH_PROJECT_UUID="<your-project-uuid>"
 
-# Optional: Langfuse v5 Cloud Observability
+# Optional Langfuse observability
 LANGFUSE_PUBLIC_KEY="pk-lf-<your-public-key>"
 LANGFUSE_SECRET_KEY="sk-lf-<your-secret-key>"
 LANGFUSE_BASE_URL="https://cloud.langfuse.com"
 ```
 
-### Install and run the workbench
+### Run the Streamlit workbench
 
 ```bash
 pip install -r requirements.txt
 streamlit run examples/workbench_demo.py
 ```
 
-### Run automated tests (zero LLM tokens)
+### Run deterministic tests without live LLM calls
 
 ```bash
-# Layer 1: Deterministic AST guardrails, dbt builder, Langfuse redaction, and UI contract suite
-pytest -v tests/test_workbench_demo_contracts.py tests/test_dbt_and_lightdash_builders.py tests/test_langfuse_tracer.py tests/test_showcase.py
+pytest -v \
+  tests/test_workbench_demo_contracts.py \
+  tests/test_dbt_and_lightdash_builders.py \
+  tests/test_langfuse_tracer.py \
+  tests/test_showcase.py
 ```
 
-### Run full live E2E walkthrough (Tab 1 → Tab 6)
+### Run the optional live end-to-end walkthrough
 
 ```bash
-# Exercises live Neon, Gemini, Lightdash, and GitHub Pages and writes .scratch/e2e_audit_report.md
 python scripts/e2e_workbench_walkthrough.py
 ```
 
+This walkthrough may call live Neon, Gemini, Lightdash, or externally published artifacts depending on configuration and available services. It writes an audit report to `.scratch/e2e_audit_report.md`; inspect the actual report and service responses before claiming a passing live E2E run.
+
+For API deployment and rollback details, see [`docs/AI_ANALYTICS_DEPLOYMENT_RUNBOOK.md`](docs/AI_ANALYTICS_DEPLOYMENT_RUNBOOK.md).
+
 ---
 
-## 6. Future work and enterprise roadmap
+## 9. Roadmap
 
-To evolve this workbench from a single-company reference control plane into a multi-team enterprise deployment, the next priorities are:
+### Priority 1 — Complete the business-to-engineering handoff
 
-### 1. Security, RBAC, and multi-tenant governance
-- **Server-enforced Row-Level Security (RLS) & SSO claims**: Bind authenticated identity (OIDC/SAML) to mandatory `tenant_id` / region predicates inside `sql_validator.py` so users and AI agents can only query authorized rows.
-- **Column-level PII policies**: Enforce dynamic masking or automatic projection stripping on PII columns (`email`, `phone`, `address`) before query results ever reach the LLM context or UI.
-- **Role-based approval separation**: Enforce two-stage sign-off where **Analytics Engineers** approve SQL/contract integrity and **Business Domain Owners** certify KPI definitions (`PROPOSED` → `CERTIFIED`).
+- Persist confirmed Business Intent, semantic decisions, and evidence as a reviewable requirement contract.
+- Produce an explicit minimal change plan: **reuse / extend / build / blocked**.
+- Add downstream dependency and impact checks, including affected models and metrics.
+- Create real GitHub Draft PRs from validated bundles, subject to repository permissions and human review.
 
-### 2. Automated review, CI/CD, and documentation freshness
-- **GitHub Actions CI/CD for dbt Docs & Elementary**: Automatically rebuild `dbt docs generate --static` and `edr report` and deploy to `gh-pages` whenever a PR touching `examples/jaffle_dbt/**` is merged.
-- **Automated Staging-vs-Prod Data Diff in CI**: Run real dbt slim CI (`state:modified+`) with automated KPI variance thresholds on every Draft PR before allowing merge.
+### Priority 2 — Strengthen trust and measurable outcomes
 
-### 3. AI output governance and 3-tier evaluation pyramid
-- **Layer 1 (Deterministic `pytest`, 0 tokens)**: Expand SQLGlot AST rules (e.g., strict `bigint` vs `integer` contract checks for PostgreSQL `COUNT(*)`, `completed_order_count` separation in marts).
-- **Layer 2 (Passive online scoring in Langfuse)**: Add explicit user feedback (👍 / 👎) tied to `trace_id` alongside automated `sql_first_pass_ok` and `failover_used` metrics.
-- **Layer 3 (Curated Golden Evaluation Dataset)**: Maintain a 5–15 question Langfuse Dataset testing single-grain convergence, primary key preservation, `SOURCE_GAP` abstention, date/status accuracy, and 1:N fanout avoidance whenever changing models or prompts.
-- **Narrative-to-Data Fact Checking**: Add a lightweight post-generation verifier that cross-checks numerical claims in the AI's executive summary against the actual SQL result set (preventing subtle interpretation slips such as conflating low gross profit dollars with low gross margin percentage).
+- Build a curated golden dataset of business questions, expected metric interpretations, and verified analytical results.
+- Evaluate requirement accuracy, gap-classification quality, SQL correctness, and time-to-reviewable-change.
+- Add narrative-to-data numeric fact checking and user-feedback-to-evaluation linkage.
+- Strengthen production RBAC, approval separation, column policies, and tenant-isolation tests.
 
-### 4. Multi-BI enterprise catalog & pluggable agent integration
-- **OpenMetadata / DataHub synchronization**: At enterprise multi-BI scale (Power BI + Lightdash + Looker), sync dbt `manifest.json` and BI semantic assets into **OpenMetadata** or **DataHub** for cross-tool lineage and lifecycle governance (`CERTIFIED` / `DEPRECATED`).
-- **MCP Server / Enterprise AI Action**: Expose the SQLGlot AST Security Gate and dbt Asset Builder as a **Model Context Protocol (MCP) server** or custom action so enterprise AI platforms (e.g., Langdock, Slack/Teams agents) can reuse the exact same governance control plane.
+### Priority 3 — Extend integrations pragmatically
+
+- Add enterprise catalog/lineage integration only when a customer requires it.
+- Support additional semantic output adapters after proving a concrete BI integration use case.
+- Expose selected capabilities through stable APIs or MCP-style integrations without duplicating existing platforms.
+
+### North-star metric
+
+**Time to Reviewable Analytics Change:** the time from a business stakeholder's initial request to a validated, engineering-reviewable analytics change proposal, measured alongside correctness and human rework—not merely the speed of SQL generation.
+
+---
+
+## License
+
+This project is distributed under the [MIT License](LICENSE).
+
+**Product principle:** *Business users define what they need. AI identifies what is missing. Analytics Engineers approve what gets built.*
