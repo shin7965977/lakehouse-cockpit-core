@@ -78,9 +78,11 @@ def _lightdash_dim_type(col_name: str, data_type: str) -> str:
 
 
 def _infer_measure_agg_from_expr(inner: exp.Expression, col_name: str) -> str:
-    """Infer a sensible Lightdash aggregation type for an AST measure expression."""
+    """Infer a sensible Lightdash aggregation type for an AST measure expression in a pre-aggregated Gold Mart."""
     if isinstance(inner, exp.Count):
-        return "COUNT_DISTINCT" if isinstance(inner.this, exp.Distinct) else "COUNT"
+        # In a pre-aggregated Gold Mart (e.g. COUNT(customer_id) AS total_customers),
+        # downstream BI roll-ups must SUM the pre-counted integers rather than COUNTing rows.
+        return "SUM"
     if isinstance(inner, exp.Avg):
         return "AVG"
     if isinstance(inner, exp.Min):
@@ -188,7 +190,7 @@ def build_dbt_and_lightdash_bundle(
         if isinstance(parsed_ast, (exp.Select, exp.Union)):
             parsed_ast.set("limit", None)
             parsed_ast.set("order", None)
-        unbounded_sql = parsed_ast.sql(dialect=sql_dialect)
+        unbounded_sql = parsed_ast.sql(dialect=sql_dialect, pretty=True)
     except Exception:
         unbounded_sql = re.sub(r"\s+LIMIT\s+\d+\s*$", "", cleaned_raw, flags=re.IGNORECASE)
 

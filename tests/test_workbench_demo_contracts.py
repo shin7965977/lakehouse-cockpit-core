@@ -601,6 +601,49 @@ def test_workbench_demo_governance_ux_tooltips_gate_catalog_and_no_manifest() ->
     assert "BI Asset Manifest" not in src
 
 
+def test_lightdash_yaml_uses_sum_for_preaggregated_count_and_pretty_prints_dbt_sql() -> None:
+    """TDD regression:
+    1. In a pre-aggregated Gold Mart, COUNT(customer_id) AS total_customers must roll up with Lightdash type='sum' (not 'count').
+    2. dbt Model (.sql) must be pretty-printed across multiple lines via sqlglot pretty=True.
+    """
+    import yaml
+
+    sql = (
+        'SELECT "customer_tier", COUNT("customer_id") AS "total_customers", '
+        'SUM("total_revenue") AS "total_revenue" '
+        'FROM "mart_customer_value" GROUP BY "customer_tier"'
+    )
+    spec = QuerySpec(spec_id="qs_ld_sum_pretty", question="Tier summary", dialect="postgres", raw_sql_override=sql)
+    bundle = build_dbt_and_lightdash_bundle(
+        query_spec=spec,
+        model_name="mart_tier_summary",
+        grain=["customer_tier"],
+        tenant_policy="single_company_public_demo",
+    )
+    ld_doc = yaml.safe_load(bundle.lightdash_yaml)
+    ld_cols = {c["name"]: c["meta"] for c in ld_doc["models"][0]["columns"]}
+    assert ld_cols["total_customers"]["metrics"]["total_customers_metric"]["type"] == "sum"
+
+    sql_body = bundle.dbt_sql.split("}}", 1)[-1].strip()
+    assert len(sql_body.splitlines()) >= 4, f"Expected pretty-printed multi-line SQL, got:\n{sql_body}"
+
+
+def test_workbench_demo_single_preset_pretty_formatter_and_bi_agnostic_copy() -> None:
+    """TDD contract: single unified preset button, _format_sql_pretty helper, and BI-agnostic Lightdash copy."""
+    mod = _load_workbench_module()
+    assert hasattr(mod, "_format_sql_pretty")
+    pretty = mod._format_sql_pretty(
+        'SELECT "customer_tier", SUM("total_revenue") AS "total_revenue" FROM "mart_customer_value" GROUP BY "customer_tier"'
+    )
+    assert len(pretty.splitlines()) >= 4
+
+    src = WORKBENCH_PATH.read_text(encoding="utf-8")
+    assert "Preset 1:" not in src and "Preset 2:" not in src and "Preset 3:" not in src
+    assert "Across our customer tiers, which segment drives the most revenue, and does it come from bigger baskets or more frequent orders?" in src
+    assert "Lightdash 為例" in src
+
+
+
 
 
 

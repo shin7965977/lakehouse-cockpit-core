@@ -259,6 +259,20 @@ AST_TOOLTIPS: dict[str, str] = {
 }
 
 
+def _format_sql_pretty(sql: str, dialect: str = "postgres") -> str:
+    """Pretty-print SQL across multiple indented lines via sqlglot (graceful fallback on non-SQL/Jinja)."""
+    clean = (sql or "").strip()
+    if not clean:
+        return ""
+    try:
+        import sqlglot
+
+        formatted = sqlglot.transpile(clean, read=dialect, write=dialect, pretty=True)
+        return formatted[0] if formatted else clean
+    except Exception:
+        return clean
+
+
 def _pill(text: str, variant: str = "slate", tooltip: str = "") -> str:
     if tooltip:
         return (
@@ -812,54 +826,16 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                 st.session_state["last_gap"] = None
                 st.rerun()
 
-        p1, p2, p3 = st.columns(3)
         preset_question = None
-        if p1.button(
-            "💡 Preset 1: Customer Value (NEW_SEMANTIC_METRIC)",
+        if st.button(
+            "💡 Across our customer tiers, which segment drives the most revenue, and does it come from bigger baskets or more frequent orders?",
             use_container_width=True,
-            help="發問客單價與最大單筆金額集中度，觸發兩段式 Query Evidence 實查 Neon 與 NEW_SEMANTIC_METRIC 語意缺口。",
+            help="一鍵送出單一 Grain 商業探索問題，體驗完整的『AI 證據查詢 → 候選 SQL 治理 → AST 安全閘門 → dbt Contract 與 BI 語意層』閉環。",
         ):
             preset_question = (
-                "Is our revenue mainly driven by high average order value and max order size "
-                "from a few key customers, or by broad order volume?"
+                "Across our customer tiers, which segment drives the most revenue, "
+                "and does it come from bigger baskets or more frequent orders?"
             )
-        if p2.button(
-            "📊 Preset 2: Monthly Revenue (REUSE_EXISTING)",
-            use_container_width=True,
-            help="發問已認證的月度營收與訂單數指標，示範 REUSE_EXISTING 重用既有語意層。",
-        ):
-            preset_question = "Show monthly realized revenue and order count from fct_orders."
-        if p3.button(
-            "🚫 Preset 3: Test 1:N Join Fanout Block",
-            use_container_width=True,
-            help="免呼叫 LLM：直接載入一條危險的 1:N Join SQL（fct_orders ⨝ fct_order_items + SUM）進 Security Gate，立即展示 AST 秒擋 JOIN_FANOUT_RISK。",
-        ):
-            fanout_sql = (
-                "SELECT o.customer_id, SUM(o.order_total) AS inflated_revenue "
-                "FROM fct_orders o "
-                "JOIN fct_order_items i ON o.order_id = i.order_id "
-                "GROUP BY o.customer_id LIMIT 20"
-            )
-            spec = QuerySpec(
-                spec_id="qs_fanout_demo",
-                question="Test 1:N join fanout protection",
-                data_sources=[DataSourceRef(relation="fct_orders")],
-                dialect="postgres",
-            )
-            st.session_state["editor_sql"] = fanout_sql
-            st.session_state["active_spec"] = spec
-            st.session_state["sent_to_gate"] = True
-            st.session_state["last_validation"] = validate_and_reconcile_sql(
-                fanout_sql,
-                spec,
-                allowed_relations={r.name for r in catalog.relations},
-                server_tenant_id=None,
-                one_to_many_joins=JAFFLE_ONE_TO_MANY_JOINS,
-            )
-            st.session_state["last_gap"] = classify_sql_semantic_gap(
-                fanout_sql, catalog, question=spec.question, dialect="postgres"
-            )
-            st.rerun()
 
         for msg in st.session_state["chat_messages"]:
             with st.chat_message(msg["role"]):
@@ -878,7 +854,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                                 f"(`{ev.get('row_count', 0)} rows` · `{str(ev.get('spec_hash', ''))[:8]}`)"
                             )
                             if ev.get("sql"):
-                                st.code(ev["sql"], language="sql")
+                                st.code(_format_sql_pretty(ev["sql"]), language="sql")
                             if ev.get("error"):
                                 st.error(ev["error"])
                             elif ev.get("rows"):
@@ -1095,7 +1071,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                         st.session_state["last_repair"] = None
                         st.session_state["last_exec_error"] = ""
                         if cand.sql:
-                            st.session_state["editor_sql"] = cand.sql
+                            st.session_state["editor_sql"] = _format_sql_pretty(cand.sql)
 
                         # Preserve original business question for downstream dbt description (avoid overwriting with refinement text)
                         original_q = next(
@@ -1189,7 +1165,10 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
             )
             hash_short = spec.compute_spec_hash()[:10] if spec else "pending"
             with st.expander(f"View Candidate SQL (Grain: {grain_lbl}) · hash: {hash_short}", expanded=True):
-                st.code(cand.sql or "-- No SQL generated (SOURCE_GAP / Abstention)", language="sql")
+                st.code(
+                    _format_sql_pretty(cand.sql) if cand.sql else "-- No SQL generated (SOURCE_GAP / Abstention)",
+                    language="sql",
+                )
 
             btn_l, btn_r = st.columns(2)
             if btn_l.button(
@@ -1364,7 +1343,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                         )
                     st.session_state["last_repair"] = rep
                     if rep.repaired and rep.repaired_sql:
-                        st.session_state["editor_sql"] = rep.repaired_sql
+                        st.session_state["editor_sql"] = _format_sql_pretty(rep.repaired_sql)
                         st.session_state["active_spec"] = rep.reconciled_spec or base_spec
                         st.session_state["last_validation"] = validate_and_reconcile_sql(
                             rep.repaired_sql,
@@ -1533,7 +1512,7 @@ def _render_tab3_build() -> None:
             unsafe_allow_html=True,
         )
         with st.expander("View Synced SQL from Explore", expanded=False):
-            st.code(st.session_state.get("editor_sql") or spec.compile_sql(), language="sql")
+            st.code(_format_sql_pretty(st.session_state.get("editor_sql") or spec.compile_sql()), language="sql")
 
     with st.container(border=True):
         st.markdown(
@@ -1656,8 +1635,13 @@ def _render_tab4_lightdash() -> None:
 
     with st.container(border=True):
         hl, hr = st.columns([2.5, 1.5])
-        hl.markdown('<div class="erp-card-title">Lightdash BI Connection & Semantic Layer</div>', unsafe_allow_html=True)
-        hl.caption(ld_status["message"])
+        hl.markdown(
+            '<div class="erp-card-title">BI Semantic Layer Adapter (BI-Agnostic · Lightdash Example)</div>',
+            unsafe_allow_html=True,
+        )
+        hl.caption(
+            f"本控制平面可適配任何 BI 軟體（Power BI `.tmdl`、Looker `.lkml`、Tableau、Lightdash），此處以 **Lightdash** 為例示範即時串接。 · {ld_status['message']}"
+        )
 
         status_label = ld_status["lightdash_status"]
         pill_var = "green" if ld_status.get("connected") else "amber"
@@ -1682,15 +1666,15 @@ def _render_tab4_lightdash() -> None:
         with st.container(border=True):
             st.markdown(
                 '<div class="erp-card-title" '
-                'title="【做什麼】依據驗證後的 dbt Gold Model，自動產出解耦的 Lightdash 語意層 YAML（定義 dimensions 與 metrics 聚合方式）。'
-                '【為什麼這麼做】把『資料品質契約（schema.yml）』與『BI 語意展示層（lightdash.yml）』解耦——資產本身由 dbt 原生 manifest.json 管理（企業 Multi-BI 階段可對接 OpenMetadata / DataHub），換用 Power BI 時只需替換成 .tmdl 產出器。" '
+                'title="【做什麼】依據驗證後的 dbt Gold Model，自動產出可適配任何 BI 軟體的語意層定義（此處以 Lightdash Semantic YAML 為例，自動定義 dimensions 與可加總的 metrics 聚合方式）。'
+                '【為什麼這麼做】把『資料品質契約（schema.yml）』與『BI 展示語意層』徹底解耦——資產本身由 dbt 原生 manifest.json 管理（企業 Multi-BI 階段可對接 OpenMetadata / DataHub），換用 Power BI（.tmdl）或 Looker（.lkml）時只需切換下游輸出器，不需重寫治理層。" '
                 'style="cursor:help;">Generated Lightdash Semantic YAML '
                 '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
                 unsafe_allow_html=True,
             )
             st.caption(
-                "Decoupled from `schema.yml` (asset metadata is managed natively by dbt `manifest.json` after PR merge; "
-                "enterprise Multi-BI setups can sync to OpenMetadata / DataHub, or emit `.tmdl` for Power BI)."
+                "適配任何 BI 軟體的解耦語意輸出，此處以 Lightdash 為例（Power BI 可輸出 `.tmdl`、Looker 可輸出 `.lkml`；"
+                "資產元資料於 PR Merge 後由 dbt 原生 `manifest.json` 統一管理）。"
             )
             st.code(bundle.lightdash_yaml, language="yaml")
     else:
