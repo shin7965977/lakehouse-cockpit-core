@@ -212,7 +212,59 @@ class _NeonReadOnlyAdapter:
             raise WarehouseAdapterError("EXECUTION_FAILED", str(exc)) from exc
 
 
-def _pill(text: str, variant: str = "slate") -> str:
+GAP_TOOLTIPS: dict[str, str] = {
+    "REUSE_EXISTING": (
+        "【做什麼】此問題已對應到 dbt 語意層既有的認證指標，可直接重用。"
+        "【為什麼這麼做】避免團隊重複造指標與口徑分歧，讓 AI 探索優先復用公司單一真相來源（Single Source of Truth）。"
+    ),
+    "NEW_SEMANTIC_METRIC": (
+        "【做什麼】底層 Gold 資料表已齊備，但這個計算公式尚未定義在 dbt 語意層中（需新增正式指標）。"
+        "【為什麼這麼做】作為治理控制平面，先把一次性 AI 公式標記出來，引導後續 Promote 進 dbt / Lightdash 語意層，避免指標散落成孤島。"
+    ),
+    "NEW_DBT_MODEL": (
+        "【做什麼】現有 Gold Mart 無法直接滿足所需顆粒度（Grain）或彙總結構，需新建一張 dbt Gold Model。"
+        "【為什麼這麼做】避免每次查詢都在 BI 端做昂貴或易錯的臨時 Join，透過 dbt 正式建表並加上 Data Contract 才安全可復用。"
+    ),
+    "TRANSFORMATION_GAP": (
+        "【做什麼】原始資料存在，但缺少必要的清洗、時點對齊或衍生轉換邏輯。"
+        "【為什麼這麼做】將商業轉換規則收斂進版本控管的 dbt Silver/Gold 層，而不是把複雜補丁寫死在 ad-hoc SQL 裡。"
+    ),
+    "SOURCE_GAP": (
+        "【做什麼】企業資料倉儲目前完全沒有此業務領域的來源資料（例如外部廣告或第三方平台）。"
+        "【為什麼這麼做】強制 AI 誠實拒答（Structured Abstention）並轉入 dlt 白名單接入提案，杜絕 LLM 捏造不存在的表與欄位。"
+    ),
+    "SEMANTIC_AMBIGUITY": (
+        "【做什麼】問題中的商業名詞（如『營收』）對應到多個不同口徑的指標，需先與業務對齊。"
+        "【為什麼這麼做】寧可先澄清也不盲猜口徑，防止 AI 吐出與財務報表對不上的數字。"
+    ),
+    "ACCESS_BLOCKED": (
+        "【做什麼】呼叫端未獲授權存取此資料域。"
+        "【為什麼這麼做】在進入查詢前先執行確定性權限攔截，確保企業資料治理邊界不被 AI 繞過。"
+    ),
+}
+
+AST_TOOLTIPS: dict[str, str] = {
+    "VALID": (
+        "【做什麼】SQL 已通過 SQLGlot 語法樹（AST）解析，符合唯讀、白名單、無 1:N Fanout 且屬於標準結構化查詢。"
+        "【為什麼這麼做】用確定性程式規則而非 Prompt 祈禱來保證安全，確保進入執行階段的 SQL 100% 可稽核。"
+    ),
+    "REQUIRES_AE_REVIEW": (
+        "【做什麼】SQL 本身是合法安全的唯讀查詢（可直接在沙盒執行），但含進階自訂公式（除法、Window Function、CTE）或風險提示，需 Analytics Engineer 審核。"
+        "【為什麼這麼做】控制平面不亂亮假綠燈——允許探索看數，但提醒在正式 Promote 進 dbt 前必須由 AE 覆核商業公式。"
+    ),
+    "BLOCKED": (
+        "【做什麼】SQL 違反確定性安全規則（寫入語法、未授權表、或 1:N Join Fanout 金額膨脹風險），已強制攔截禁止執行。"
+        "【為什麼這麼做】在查詢碰到資料庫之前就擋掉破壞性操作與靜默算錯帳的風險，守住企業資料可信度。"
+    ),
+}
+
+
+def _pill(text: str, variant: str = "slate", tooltip: str = "") -> str:
+    if tooltip:
+        return (
+            f'<span class="erp-pill pill-{variant}" title="{html.escape(tooltip)}" '
+            f'style="cursor:help;">{html.escape(text)}</span>'
+        )
     return f'<span class="erp-pill pill-{variant}">{html.escape(text)}</span>'
 
 
@@ -731,7 +783,8 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
         with h_left:
             st.markdown(
                 '<div class="erp-card-title" '
-                'title="探索與商業假設對齊階段：先與 AI 商業顧問對話並執行 0–2 條唯讀 Query Evidence（直接查 Neon 真實資料），確認業務問題與口徑後再收斂成正式候選 SQL。" '
+                'title="【做什麼】與 AI 顧問進行多輪商業假設對齊，並先跑 0–2 條唯讀 Query Evidence 直接查證 Neon 真實數據。'
+                '【為什麼這麼做】把 AI 探索接進治理閉環的第一步：先用真實資料驗證方向與口徑，再收斂成正式候選 SQL，避免一開始就盲目建表。" '
                 'style="cursor:help;">1. Business Consultation & Intent Framing '
                 '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
                 unsafe_allow_html=True,
@@ -1101,7 +1154,8 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
             with top_l:
                 st.markdown(
                     f'<div class="erp-card-title" '
-                    f'title="定稿候選 SQL 階段：將前一步探索對話收斂為唯一 1 條單一 Grain（顆粒度）的標準 SQL，附上白話說明、前提假設與初步 AST 驗證，支援多輪微調（v1 → v2）後再送入 Security Gate。" '
+                    f'title="【做什麼】將前一步探索收斂為唯一 1 條單一 Grain（顆粒度）的候選 SQL，附上白話說明、前提假設與初步 AST 驗證（支援 v1 → v2 微調）。'
+                    f'【為什麼這麼做】正式 dbt 資產必須有明確單一 Grain 與透明口徑，這個關卡讓業務與分析師在執行與建表前先對齊商業邏輯。" '
                     f'style="cursor:help;">Candidate Governed Query '
                     f'<span style="color:#64748b;font-size:0.85rem;">ⓘ</span> &nbsp;{_pill(f"v{cand.version}", "blue")}</div>'
                     f'<div class="erp-card-sub">{html.escape(cand.title or "Governed Analytical Candidate")}</div>',
@@ -1113,7 +1167,10 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                 ast_status = val.status if val else "PENDING"
                 ast_variant = "green" if ast_status == "VALID" else ("red" if ast_status == "BLOCKED" else "amber")
                 st.markdown(
-                    f'<div class="erp-pill-row">{_pill(gap_label, gap_variant)}{_pill(f"AST: {ast_status}", ast_variant)}</div>',
+                    f'<div class="erp-pill-row">'
+                    f'{_pill(gap_label, gap_variant, tooltip=GAP_TOOLTIPS.get(gap_label, ""))}'
+                    f'{_pill(f"AST: {ast_status}", ast_variant, tooltip=AST_TOOLTIPS.get(ast_status, ""))}'
+                    f'</div>',
                     unsafe_allow_html=True,
                 )
 
@@ -1160,7 +1217,8 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                 gl, gr = st.columns([3, 1])
                 gl.markdown(
                     '<div class="erp-card-title" '
-                    'title="語意缺口自動分類（7 種治理狀態）：依據 dbt Metadata Catalog 與 SQL AST，自動判斷此查詢屬於重用既有指標 (REUSE_EXISTING)、新增語意指標 (NEW_SEMANTIC_METRIC)、新建 dbt Model (NEW_DBT_MODEL) 或缺少資料源 (SOURCE_GAP)，決定後續 Promote to Build 或 dlt 提案路徑。" '
+                    'title="【做什麼】依據 dbt Metadata Catalog 與 SQL AST，自動將此查詢歸類為 7 種治理狀態之一（如重用既有指標、新增語意指標或缺少資料源）。'
+                    '【為什麼這麼做】讓控制平面自動決定治理路徑：能重用就重用、缺指標就 Promote 進 dbt/Lightdash、缺資料源就開 dlt 提案，不讓野 SQL 失控蔓延。" '
                     'style="cursor:help;">Semantic Gap Classification '
                     '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
                     unsafe_allow_html=True,
@@ -1168,7 +1226,10 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                 gl.caption(gap.reason)
                 g_val = gap.classification.value
                 g_var = "green" if g_val == "REUSE_EXISTING" else ("red" if g_val in ("SOURCE_GAP", "ACCESS_BLOCKED") else "amber")
-                gr.markdown(f'<div class="erp-pill-row">{_pill(g_val, g_var)}</div>', unsafe_allow_html=True)
+                gr.markdown(
+                    f'<div class="erp-pill-row">{_pill(g_val, g_var, tooltip=GAP_TOOLTIPS.get(g_val, ""))}</div>',
+                    unsafe_allow_html=True,
+                )
 
         with st.container(border=True):
             sl, sr = st.columns([2.2, 1.8])
@@ -1191,11 +1252,12 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
             )
             st.session_state["editor_sql"] = sql_text
 
-            g1, g2, g3, g4 = st.columns(4)
-            if g1.button(
-                "🛡️ Validate & AST Reconcile",
+            g_main, g_repair = st.columns([2.2, 1.2])
+            if g_main.button(
+                "🛡️ Validate, Confirm & Execute (Read-Only)",
+                type="primary",
                 use_container_width=True,
-                help="用 SQLGlot 解析語法樹：驗證唯讀 SELECT、授權白名單、1:N Join Fanout，並產生 SQL Diff 與重算 spec_hash。",
+                help="【強制單鍵安全流程】先跑 SQLGlot AST 安全驗證（擋寫入/未授權表/1:N Fanout/平均數的平均）→ 通過即自動簽核最新 spec_hash → 在 Neon READ ONLY 沙盒執行回傳真實預覽（無法繞過 AST 驗證）。",
             ):
                 base_spec = st.session_state.get("active_spec") or QuerySpec(
                     spec_id="qs_manual_001",
@@ -1213,14 +1275,51 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                     one_to_many_joins=JAFFLE_ONE_TO_MANY_JOINS,
                 )
                 st.session_state["last_validation"] = val
-                st.session_state["active_spec"] = val.reconciled_spec or base_spec
                 st.session_state["last_gap"] = classify_sql_semantic_gap(
                     sql_text, catalog, question=base_spec.question, dialect="postgres"
                 )
-                st.session_state["last_exec_error"] = ""
-                st.rerun()
+                if val.status == "BLOCKED":
+                    st.session_state["active_spec"] = val.reconciled_spec or base_spec
+                    st.session_state["last_preview_df"] = None
+                    st.session_state["last_exec_error"] = "; ".join(val.messages)
+                    st.error(f"Execution BLOCKED by AST Security Gate ({', '.join(val.reason_codes)}): {'; '.join(val.messages)}")
+                else:
+                    confirmed_spec = (val.reconciled_spec or base_spec).confirm_intent(confirmed_by="analytics_engineer")
+                    st.session_state["active_spec"] = confirmed_spec
+                    with trace_turn(
+                        name="workbench_execute_neon_readonly",
+                        session_id=st.session_state["trace_session_id"],
+                        input_data={"sql": val.executable_sql or sql_text},
+                        metadata={"model": st.session_state.get("selected_gemini_model", DEFAULT_GEMINI_MODEL), "tab": "tab2_execute"},
+                        tags=["tab2_execute", "neon_readonly"],
+                    ) as exec_obs:
+                        try:
+                            with st.spinner("AST Verified & Signed — Executing READ ONLY query against Neon PostgreSQL..."):
+                                df = execute_neon_readonly(val.executable_sql or sql_text, max_rows=50, db_url=db_url)
+                            exec_obs.update(output={"row_count": len(df), "columns": list(df.columns)})
+                            record_trace_score(
+                                name="sql_first_pass_ok",
+                                value=1 if not df.empty else 0,
+                                data_type="NUMERIC",
+                                comment=f"rows={len(df)}",
+                            )
+                            if df.empty:
+                                st.warning("Query returned 0 rows (Fail-Loud: no dummy rows substituted).")
+                            else:
+                                st.session_state["last_preview_df"] = df
+                                st.session_state["last_exec_error"] = ""
+                        except Exception as exc:
+                            exec_obs.update(level="ERROR", status_message=str(exc))
+                            record_trace_score(
+                                name="sql_first_pass_ok",
+                                value=0,
+                                data_type="NUMERIC",
+                                comment=str(exc)[:200],
+                            )
+                            st.session_state["last_exec_error"] = str(exc)
+                            st.error(f"Neon Read-Only Execution Failed (try **🔧 Auto-Repair**): {exc}")
 
-            if g2.button(
+            if g_repair.button(
                 "🔧 Auto-Repair (Bounded)",
                 use_container_width=True,
                 help=f"有界自動修復（最多 2 次嘗試）：當 SQL 驗證或執行報錯時，呼叫 {DEFAULT_GEMINI_MODEL} 修復並自動重過 AST 安全閘門與 Neon EXPLAIN，顯示修復前後 SQL Diff。",
@@ -1240,8 +1339,8 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                         name="workbench_auto_repair",
                         session_id=st.session_state["trace_session_id"],
                         input_data={"broken_sql": sql_text, "error": err_ctx},
-                        metadata={"model": DEFAULT_GEMINI_MODEL, "tab": "tab2_repair"},
-                        tags=["tab2_auto_repair", DEFAULT_GEMINI_MODEL],
+                        metadata={"model": st.session_state.get("selected_gemini_model", DEFAULT_GEMINI_MODEL), "tab": "tab2_repair"},
+                        tags=["tab2_auto_repair", st.session_state.get("selected_gemini_model", DEFAULT_GEMINI_MODEL)],
                     ) as rep_obs:
                         with st.spinner("Running bounded SQL Auto-Repair (max 2 attempts) + Neon EXPLAIN..."):
                             rep = repair_sql_bounded(
@@ -1278,61 +1377,6 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Auto-Repair Fail-Loud Halt: {exc}")
-
-            if g3.button(
-                "✅ Confirm spec_hash",
-                use_container_width=True,
-                help="Human-in-the-Loop 確認：鎖定核准目前驗證通過的 spec_hash，允許唯讀執行。",
-            ):
-                if spec is None or val is None or val.status == "BLOCKED":
-                    st.error("Run Validate & AST Reconcile first (must not be BLOCKED).")
-                else:
-                    st.session_state["active_spec"] = spec.confirm_intent(confirmed_by="analytics_engineer")
-                    st.rerun()
-
-            if g4.button(
-                "▶️ Execute Read-Only (Neon)",
-                type="primary",
-                use_container_width=True,
-                help="在 Neon PostgreSQL 的 SET TRANSACTION READ ONLY 沙盒執行查詢，回傳真實預覽結果（零寫入）。",
-            ):
-                if val is None or val.status == "BLOCKED":
-                    st.error("Execution BLOCKED: SQL has not passed the AST Security Gate.")
-                elif spec is None or not spec.is_confirmation_valid():
-                    st.warning("Human-in-the-Loop Gate: Click **Confirm spec_hash** before executing.")
-                else:
-                    with trace_turn(
-                        name="workbench_execute_neon_readonly",
-                        session_id=st.session_state["trace_session_id"],
-                        input_data={"sql": val.executable_sql or sql_text},
-                        metadata={"model": DEFAULT_GEMINI_MODEL, "tab": "tab2_execute"},
-                        tags=["tab2_execute", "neon_readonly"],
-                    ) as exec_obs:
-                        try:
-                            with st.spinner("Executing READ ONLY query against Neon PostgreSQL..."):
-                                df = execute_neon_readonly(val.executable_sql or sql_text, max_rows=50, db_url=db_url)
-                            exec_obs.update(output={"row_count": len(df), "columns": list(df.columns)})
-                            record_trace_score(
-                                name="sql_first_pass_ok",
-                                value=1 if not df.empty else 0,
-                                data_type="NUMERIC",
-                                comment=f"rows={len(df)}",
-                            )
-                            if df.empty:
-                                st.warning("Query returned 0 rows (Fail-Loud: no dummy rows substituted).")
-                            else:
-                                st.session_state["last_preview_df"] = df
-                                st.session_state["last_exec_error"] = ""
-                        except Exception as exc:
-                            exec_obs.update(level="ERROR", status_message=str(exc))
-                            record_trace_score(
-                                name="sql_first_pass_ok",
-                                value=0,
-                                data_type="NUMERIC",
-                                comment=str(exc)[:200],
-                            )
-                            st.session_state["last_exec_error"] = str(exc)
-                            st.error(f"Neon Read-Only Execution Failed (try **🔧 Auto-Repair**): {exc}")
 
             # Validation & Repair Status + SQL Diff
             val = st.session_state.get("last_validation")
@@ -1372,29 +1416,53 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                     st.rerun()
                 st.dataframe(preview_df, use_container_width=True, hide_index=True)
 
-    # ── Step 4: Live Catalog Search Cards (ERP parity) ─────────────────────────
+    # ── Step 4: Live Catalog Explorer + Official dbt Docs Lineage ──────────────
     with st.container(border=True):
-        st.markdown('<div class="erp-card-title">🔍 Live dbt Metadata Catalog Search</div>', unsafe_allow_html=True)
-        default_search = (
-            st.session_state["chat_messages"][-1]["content"]
-            if st.session_state["chat_messages"]
-            else "revenue"
+        cat_l, cat_r = st.columns([2.5, 1.5])
+        cat_l.markdown(
+            '<div class="erp-card-title" '
+            'title="【做什麼】直接瀏覽與搜尋 dbt 已治理的 Gold 表、欄位與認證指標，並一鍵開啟官方 dbt Docs 檢視完整血緣 DAG。'
+            '【為什麼這麼做】讓探索者與 AI 共用同一份 dbt Metadata Catalog（Single Source of Truth），不重造血緣圖工具，直接串接原生 dbt Docs。" '
+            'style="cursor:help;">🔍 Live dbt Metadata Catalog & Lineage '
+            '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
+            unsafe_allow_html=True,
         )
-        search_q = st.text_input(
-            "Search certified metrics & governed Gold tables:",
-            value=default_search[:80],
+        cat_r.link_button(
+            "🗺️ Open Lineage DAG in Official dbt Docs ↗",
+            DBT_DOCS_PAGES_URL,
+            use_container_width=True,
+        )
+
+        f1, f2 = st.columns([1.4, 2.6])
+        rel_options = [f"All Gold Models ({len(catalog.relations)})"] + [r.name for r in catalog.relations]
+        selected_rel = f1.selectbox("Browse Governed Gold Model:", options=rel_options, key="catalog_model_select")
+        search_q = f2.text_input(
+            "Or filter certified metrics & tables by keyword:",
+            value="",
+            placeholder="e.g., revenue, customer_tier, gross_profit...",
             key="catalog_search_box",
         )
-        search_res = catalog.search(search_q)
+
+        if search_q.strip():
+            search_res = catalog.search(search_q.strip())
+            matched_metrics = search_res.metrics
+            matched_rels = search_res.relations
+        elif selected_rel != rel_options[0]:
+            matched_rels = [r for r in catalog.relations if r.name == selected_rel]
+            matched_metrics = [m for m in catalog.metrics if m.source_relation == selected_rel]
+        else:
+            matched_rels = list(catalog.relations)
+            matched_metrics = list(catalog.metrics)
+
         mc1, mc2 = st.columns(2)
         with mc1:
-            st.markdown(f"**Matched Certified Metrics ({len(search_res.metrics)})**")
-            if search_res.metrics:
+            st.markdown(f"**Certified Metrics ({len(matched_metrics)})**")
+            if matched_metrics:
                 st.dataframe(
                     pd.DataFrame(
                         [
                             {"metric": m.name, "label": m.label, "table": m.source_relation, "agg": f"{m.measure_agg}({m.measure_expr})"}
-                            for m in search_res.metrics
+                            for m in matched_metrics
                         ]
                     ),
                     use_container_width=True,
@@ -1403,20 +1471,32 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
             else:
                 st.caption("No exact certified metric matched — candidate for `NEW_SEMANTIC_METRIC`.")
         with mc2:
-            st.markdown(f"**Related Governed Tables ({len(search_res.relations)})**")
-            if search_res.relations:
+            if len(matched_rels) == 1:
+                r0 = matched_rels[0]
+                st.markdown(f"**Schema Columns: `{r0.name}` ({len(r0.columns)} cols)**")
+                st.caption(r0.description)
                 st.dataframe(
                     pd.DataFrame(
-                        [
-                            {"relation": r.name, "layer": r.layer, "columns": len(r.columns), "description": r.description}
-                            for r in search_res.relations
-                        ]
+                        [{"column": c.name, "type": c.data_type, "description": c.description} for c in r0.columns]
                     ),
                     use_container_width=True,
                     hide_index=True,
                 )
             else:
-                st.caption("No matching table in governed catalog.")
+                st.markdown(f"**Governed Gold Models ({len(matched_rels)})**")
+                if matched_rels:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {"relation": r.name, "layer": r.layer, "columns": len(r.columns), "description": r.description}
+                                for r in matched_rels
+                            ]
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.caption("No matching table in governed catalog.")
 
 
 def _render_tab3_build() -> None:
@@ -1540,11 +1620,25 @@ def _render_tab3_build() -> None:
         col1, col2 = st.columns(2)
         with col1:
             with st.container(border=True):
-                st.markdown('<div class="erp-card-title">dbt Model (.sql)</div>', unsafe_allow_html=True)
+                st.markdown(
+                    '<div class="erp-card-title" '
+                    'title="【做什麼】將通過沙盒驗證的探索 SQL 自動轉譯為標準 dbt Gold Model：剝除探索用 ORDER BY / LIMIT，並將上游表名改寫為 {{ ref(...) }}。'
+                    '【為什麼這麼做】把一次性 AI 探索沉澱成可版本控管、具完整 DAG 血緣的正式資料資產，Merge 後直接納入 dbt 原生 manifest.json 管理。" '
+                    'style="cursor:help;">dbt Model (.sql) '
+                    '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
+                    unsafe_allow_html=True,
+                )
                 st.code(bundle.dbt_sql, language="sql")
         with col2:
             with st.container(border=True):
-                st.markdown('<div class="erp-card-title">Enforced Data Contract (schema.yml)</div>', unsafe_allow_html=True)
+                st.markdown(
+                    '<div class="erp-card-title" '
+                    'title="【做什麼】自動生成開啟 contract.enforced: true 的 dbt schema.yml，鎖定所有輸出欄位型別、主鍵 not_null/unique 測試與 spec_hash 追溯元資料。'
+                    '【為什麼這麼做】作為治理控制平面的核心契約——強制資料庫在建表階段就擋下型別破壞與空值異常，不讓壞資料流入下游 BI。" '
+                    'style="cursor:help;">Enforced Data Contract (schema.yml) '
+                    '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
+                    unsafe_allow_html=True,
+                )
                 st.code(bundle.schema_yaml, language="yaml")
 
         n1, n2 = st.columns(2)
@@ -1562,7 +1656,7 @@ def _render_tab4_lightdash() -> None:
 
     with st.container(border=True):
         hl, hr = st.columns([2.5, 1.5])
-        hl.markdown('<div class="erp-card-title">Lightdash Semantic Status & BI Asset Manifest</div>', unsafe_allow_html=True)
+        hl.markdown('<div class="erp-card-title">Lightdash BI Connection & Semantic Layer</div>', unsafe_allow_html=True)
         hl.caption(ld_status["message"])
 
         status_label = ld_status["lightdash_status"]
@@ -1585,18 +1679,22 @@ def _render_tab4_lightdash() -> None:
                 )
 
     if bundle is not None:
-        c1, c2 = st.columns([1.2, 1.8])
-        with c1:
-            with st.container(border=True):
-                st.markdown('<div class="erp-card-title">BI Asset Manifest</div>', unsafe_allow_html=True)
-                st.json(bundle.bi_asset_manifest.model_dump())
-        with c2:
-            with st.container(border=True):
-                st.markdown('<div class="erp-card-title">Generated Lightdash Semantic YAML</div>', unsafe_allow_html=True)
-                st.caption("Decoupled from `schema.yml`. For Power BI (PBIP), the same builder outputs `.tmdl` definitions.")
-                st.code(bundle.lightdash_yaml, language="yaml")
+        with st.container(border=True):
+            st.markdown(
+                '<div class="erp-card-title" '
+                'title="【做什麼】依據驗證後的 dbt Gold Model，自動產出解耦的 Lightdash 語意層 YAML（定義 dimensions 與 metrics 聚合方式）。'
+                '【為什麼這麼做】把『資料品質契約（schema.yml）』與『BI 語意展示層（lightdash.yml）』解耦——資產本身由 dbt 原生 manifest.json 管理（企業 Multi-BI 階段可對接 OpenMetadata / DataHub），換用 Power BI 時只需替換成 .tmdl 產出器。" '
+                'style="cursor:help;">Generated Lightdash Semantic YAML '
+                '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                "Decoupled from `schema.yml` (asset metadata is managed natively by dbt `manifest.json` after PR merge; "
+                "enterprise Multi-BI setups can sync to OpenMetadata / DataHub, or emit `.tmdl` for Power BI)."
+            )
+            st.code(bundle.lightdash_yaml, language="yaml")
     else:
-        st.info("Build a model in **3️⃣ Build (dbt + Contract)** first to preview its generated Lightdash Semantic YAML & BI Asset Manifest.")
+        st.info("Build a model in **3️⃣ Build (dbt + Contract)** first to preview its generated Lightdash Semantic YAML.")
 
 
 def _render_tab5_review_release() -> None:

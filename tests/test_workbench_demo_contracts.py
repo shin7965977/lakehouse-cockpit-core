@@ -569,6 +569,39 @@ def test_gemini_non_transient_error_fails_loud_immediately(monkeypatch) -> None:
     assert attempted == ["gemini-3.8-flash"]
 
 
+def test_workbench_demo_governance_ux_tooltips_gate_catalog_and_no_manifest() -> None:
+    """TDD contract:
+    1. GAP_TOOLTIPS & AST_TOOLTIPS cover all states with What + Why ('為什麼').
+    2. Tab 3/4 artifact headers (dbt Model, Enforced Data Contract, Generated Lightdash Semantic YAML) have hover tooltips.
+    3. Security Gate merges Validate + Confirm + Execute into one mandatory primary button.
+    4. Catalog includes a Gold Model selector + direct dbt Docs Lineage link.
+    5. Custom BI Asset Manifest UI block is removed.
+    """
+    mod = _load_workbench_module()
+    assert hasattr(mod, "GAP_TOOLTIPS") and hasattr(mod, "AST_TOOLTIPS")
+    for k in ("REUSE_EXISTING", "NEW_SEMANTIC_METRIC", "NEW_DBT_MODEL", "SOURCE_GAP"):
+        assert k in mod.GAP_TOOLTIPS and "為什麼" in mod.GAP_TOOLTIPS[k]
+    for k in ("VALID", "REQUIRES_AE_REVIEW", "BLOCKED"):
+        assert k in mod.AST_TOOLTIPS and "為什麼" in mod.AST_TOOLTIPS[k]
+
+    src = WORKBENCH_PATH.read_text(encoding="utf-8")
+    for heading in (
+        ">dbt Model (.sql)",
+        ">Enforced Data Contract (schema.yml)",
+        ">Generated Lightdash Semantic YAML",
+    ):
+        idx = src.find(heading)
+        assert idx != -1, f"Missing heading '{heading}'"
+        window = src[max(0, idx - 420) : idx + 120]
+        assert "title=" in window and "為什麼" in window, f"Heading '{heading}' missing What/Why hover tooltip"
+
+    assert "Validate, Confirm & Execute (Read-Only)" in src
+    assert "✅ Confirm spec_hash" not in src
+    assert "Open Lineage DAG in Official dbt Docs" in src
+    assert "BI Asset Manifest" not in src
+
+
+
 
 
 
