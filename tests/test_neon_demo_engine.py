@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from contextlib import closing
+
 from dotenv import load_dotenv
+import psycopg2
 import pytest
 
 from services.neon_demo_engine import (
@@ -14,6 +17,8 @@ from services.neon_demo_engine import (
     build_jaffle_catalog,
     execute_neon_readonly,
     fetch_demo_state,
+    get_database_url,
+    repair_day15_dirty_data_wap,
     reset_demo,
     run_day5_normal_refresh,
     run_day10_scd_type2,
@@ -86,6 +91,8 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
     assert r15["lkg_preserved"] is True
     assert r15["failed_check_count"] >= 3
     assert r15["lkg_order_count"] == 560
+    assert r15["gold_order_count"] == 560
+    assert r15["gold_realized_revenue"] == r15["lkg_realized_revenue"]
     state15 = fetch_demo_state()
     assert state15["quarantine_count"] >= 5  # Populated dynamically by real `dbt test --store-failures`!
 
@@ -97,6 +104,34 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
 
     df = execute_neon_readonly("SELECT COUNT(*) AS cnt FROM fct_orders")
     assert int(df.iloc[0]["cnt"]) == 560  # Production still intact at LKG
+
+    # Simulate an unrelated upstream error that the fixture repair must preserve.
+    with closing(psycopg2.connect(get_database_url())) as conn:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO raw.raw_orders VALUES (NULL, 1, '2025-07-16', 'Completed', 10.00, 2.00)"
+            )
+        blocked_repair = repair_day15_dirty_data_wap()
+        assert blocked_repair["published_to_gold"] is False
+        assert blocked_repair["gold_order_count"] == 560
+        assert any(
+            "not_null_candidate_fct_orders_order_id" in row["dbt_audit_table"]
+            for row in blocked_repair["failure_rows"]
+        )
+        with conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM raw.raw_orders WHERE order_id IS NULL AND order_date = '2025-07-16'")
+
+    recovered = repair_day15_dirty_data_wap()
+    assert recovered["status"] == "HEALTHY"
+    assert recovered["published_to_gold"] is True
+    assert recovered["gold_order_count"] == 560
+    state_recovered = fetch_demo_state()
+    evidence = state_recovered["day15_failure_evidence"]
+    assert evidence["run_id"] == r15["run_id"]
+    assert evidence["rows"] == state15["quarantine_rows"]
+    assert not any(
+        "candidate_fct_orders" in row["dbt_audit_table"] for row in state_recovered["quarantine_rows"]
+    )
 
     # Leave Neon clean at Day 0
     r_final = reset_demo()

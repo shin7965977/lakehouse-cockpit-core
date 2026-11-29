@@ -58,6 +58,7 @@ from services.neon_demo_engine import (
     build_jaffle_catalog,
     execute_neon_readonly,
     fetch_demo_state,
+    repair_day15_dirty_data_wap,
     reset_demo,
     run_day5_normal_refresh,
     run_day10_scd_type2,
@@ -712,6 +713,19 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
                 st.rerun()
 
         latest = state.get("latest_run")
+        if (
+            is_live
+            and current_day == "15"
+            and latest
+            and latest["run_day"] == 15
+            and latest["status"] == "DEGRADED_LKG"
+            and st.button("Repair Day 15 and rerun checks", key="repair_day15")
+        ):
+            with st.spinner("Correcting the demo fixture and rerunning candidate checks…"):
+                st.session_state["last_timeline_result"] = repair_day15_dirty_data_wap(db_url)
+                st.session_state["timeline_live_state"] = fetch_demo_state(db_url)
+            st.rerun()
+
         if latest:
             run_day = int(latest["run_day"])
             st_status = latest["status"]
@@ -726,7 +740,7 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
 
             # Business & Architecture Explanation Card
             narr = SCENARIO_NARRATIVES.get(run_day)
-            if narr:
+            if narr and latest["event_type"] != "DAY15_DIRTY_DATA_WAP_RECOVERED":
                 n1, n2 = st.columns(2)
                 with n1:
                     st.info(f"**📌 發生了什麼事（What Happened）**\n\n{narr['what']}\n\n**🛠️ dbt 怎麼解決（How dbt Solved It）**\n\n{narr['how']}")
@@ -739,6 +753,11 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
             if "wap_checks" in details:
                 st.markdown("#### Real dbt Test Results (`dbt test --select candidate_fct_orders --store-failures`)")
                 st.dataframe(pd.DataFrame(details["wap_checks"]), use_container_width=True, hide_index=True)
+
+            if run_day == 15 and state.get("day15_failure_evidence"):
+                evidence = state["day15_failure_evidence"]
+                with st.expander(f"Previous Day 15 failure evidence · run #{evidence['run_id']}"):
+                    st.dataframe(pd.DataFrame(evidence["rows"]), use_container_width=True, hide_index=True)
 
             if "ci_gates" in details:
                 st.markdown("#### CI/CD PR Gate Results (`feat/update-revenue-filter`)")
