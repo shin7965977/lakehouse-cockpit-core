@@ -573,18 +573,19 @@ def test_gemini_non_transient_error_fails_loud_immediately(monkeypatch) -> None:
 
 def test_workbench_demo_governance_ux_tooltips_gate_catalog_and_no_manifest() -> None:
     """TDD contract:
-    1. GAP_TOOLTIPS & AST_TOOLTIPS cover all states with What + Why ('為什麼').
+    1. GAP_TOOLTIPS & AST_TOOLTIPS cover all states with [What] + [Why].
     2. Tab 3/4 artifact headers (dbt Model, Enforced Data Contract, Generated Lightdash Semantic YAML) have hover tooltips.
     3. Security Gate merges Validate + Confirm + Execute into one mandatory primary button.
     4. Catalog includes a Gold Model selector + direct dbt Docs Lineage link.
     5. Custom BI Asset Manifest UI block is removed.
+    6. Tab 1 embeds the standalone two-lane quality gates HTML diagram.
     """
     mod = _load_workbench_module()
     assert hasattr(mod, "GAP_TOOLTIPS") and hasattr(mod, "AST_TOOLTIPS")
     for k in ("REUSE_EXISTING", "NEW_SEMANTIC_METRIC", "NEW_DBT_MODEL", "SOURCE_GAP"):
-        assert k in mod.GAP_TOOLTIPS and "為什麼" in mod.GAP_TOOLTIPS[k]
+        assert k in mod.GAP_TOOLTIPS and "[Why]" in mod.GAP_TOOLTIPS[k]
     for k in ("VALID", "REQUIRES_AE_REVIEW", "BLOCKED"):
-        assert k in mod.AST_TOOLTIPS and "為什麼" in mod.AST_TOOLTIPS[k]
+        assert k in mod.AST_TOOLTIPS and "[Why]" in mod.AST_TOOLTIPS[k]
 
     src = WORKBENCH_PATH.read_text(encoding="utf-8")
     for heading in (
@@ -595,12 +596,14 @@ def test_workbench_demo_governance_ux_tooltips_gate_catalog_and_no_manifest() ->
         idx = src.find(heading)
         assert idx != -1, f"Missing heading '{heading}'"
         window = src[max(0, idx - 420) : idx + 120]
-        assert "title=" in window and "為什麼" in window, f"Heading '{heading}' missing What/Why hover tooltip"
+        assert "title=" in window and "[Why]" in window, f"Heading '{heading}' missing What/Why hover tooltip"
 
     assert "Validate, Confirm & Execute (Read-Only)" in src
     assert "✅ Confirm spec_hash" not in src
     assert "Open Lineage DAG in Official dbt Docs" in src
     assert "BI Asset Manifest" not in src
+    assert "QUALITY_GATES_DIAGRAM_PATH" in src
+    assert "workbench-quality-gates.html" in src
 
 
 def test_lightdash_yaml_uses_sum_for_preaggregated_count_and_pretty_prints_dbt_sql() -> None:
@@ -642,7 +645,7 @@ def test_workbench_demo_single_preset_pretty_formatter_and_bi_agnostic_copy() ->
     src = WORKBENCH_PATH.read_text(encoding="utf-8")
     assert "Preset 1:" not in src and "Preset 2:" not in src and "Preset 3:" not in src
     assert "Across our customer tiers, which segment drives the most revenue, and does it come from bigger baskets or more frequent orders?" in src
-    assert "Lightdash 為例" in src
+    assert "with **Lightdash** as an example" in src
 
 
 

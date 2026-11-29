@@ -86,6 +86,7 @@ GEMINI_MODEL_OPTIONS = (
 ELEMENTARY_REPORT_PATH = ROOT / "examples" / "demo_artifacts" / "elementary_report.html"
 DBT_DOCS_STATIC_PATH = ROOT / "examples" / "demo_artifacts" / "dbt_docs_static.html"
 TIMELINE_SNAPSHOTS_PATH = ROOT / "examples" / "demo_artifacts" / "timeline_snapshots.json"
+QUALITY_GATES_DIAGRAM_PATH = ROOT / "examples" / "demo_artifacts" / "workbench-quality-gates.html"
 GH_PAGES_BASE = "https://shin7965977.github.io/lakehouse-cockpit-core"
 ELEMENTARY_PAGES_URL = f"{GH_PAGES_BASE}/elementary_report.html"
 DBT_DOCS_PAGES_URL = f"{GH_PAGES_BASE}/dbt_docs_static.html"
@@ -216,47 +217,47 @@ class _NeonReadOnlyAdapter:
 
 GAP_TOOLTIPS: dict[str, str] = {
     "REUSE_EXISTING": (
-        "【做什麼】此問題已對應到 dbt 語意層既有的認證指標，可直接重用。"
-        "【為什麼這麼做】避免團隊重複造指標與口徑分歧，讓 AI 探索優先復用公司單一真相來源（Single Source of Truth）。"
+        "[What] This question maps directly to a certified metric already defined in the dbt semantic layer. "
+        "[Why] Prevents duplicate metric definitions and divergent business logic by prioritizing the Single Source of Truth."
     ),
     "NEW_SEMANTIC_METRIC": (
-        "【做什麼】底層 Gold 資料表已齊備，但這個計算公式尚未定義在 dbt 語意層中（需新增正式指標）。"
-        "【為什麼這麼做】作為治理控制平面，先把一次性 AI 公式標記出來，引導後續 Promote 進 dbt / Lightdash 語意層，避免指標散落成孤島。"
+        "[What] The underlying Gold table already exists, but this formula is not yet defined in the dbt semantic layer (a new metric is needed). "
+        "[Why] Flags one-off AI formulas so they can be promoted into governed dbt / BI semantic definitions instead of becoming isolated ad-hoc SQL."
     ),
     "NEW_DBT_MODEL": (
-        "【做什麼】現有 Gold Mart 無法直接滿足所需顆粒度（Grain）或彙總結構，需新建一張 dbt Gold Model。"
-        "【為什麼這麼做】避免每次查詢都在 BI 端做昂貴或易錯的臨時 Join，透過 dbt 正式建表並加上 Data Contract 才安全可復用。"
+        "[What] Existing Gold Marts do not match the required grain or aggregation structure, so a new dbt Gold model is needed. "
+        "[Why] Avoids fragile, expensive ad-hoc joins in BI tools by materializing a contract-enforced, reusable dbt model."
     ),
     "TRANSFORMATION_GAP": (
-        "【做什麼】原始資料存在，但缺少必要的清洗、時點對齊或衍生轉換邏輯。"
-        "【為什麼這麼做】將商業轉換規則收斂進版本控管的 dbt Silver/Gold 層，而不是把複雜補丁寫死在 ad-hoc SQL 裡。"
+        "[What] Raw source data exists, but required cleansing, point-in-time alignment, or derived transformation logic is missing. "
+        "[Why] Centralizes business transformation rules in version-controlled dbt Silver/Gold layers rather than hardcoding patches in ad-hoc SQL."
     ),
     "SOURCE_GAP": (
-        "【做什麼】企業資料倉儲目前完全沒有此業務領域的來源資料（例如外部廣告或第三方平台）。"
-        "【為什麼這麼做】強制 AI 誠實拒答（Structured Abstention）並轉入 dlt 白名單接入提案，杜絕 LLM 捏造不存在的表與欄位。"
+        "[What] The warehouse currently has no source data for this business domain (e.g., external ad platforms or third-party tools). "
+        "[Why] Forces structured abstention and routes to an allowlisted dlt ingestion proposal so the LLM never fabricates non-existent tables."
     ),
     "SEMANTIC_AMBIGUITY": (
-        "【做什麼】問題中的商業名詞（如『營收』）對應到多個不同口徑的指標，需先與業務對齊。"
-        "【為什麼這麼做】寧可先澄清也不盲猜口徑，防止 AI 吐出與財務報表對不上的數字。"
+        "[What] Business terms in the question (such as 'revenue') match multiple metric definitions and require stakeholder alignment. "
+        "[Why] Clarifies intent up front instead of guessing, preventing numbers that conflict with finance reports."
     ),
     "ACCESS_BLOCKED": (
-        "【做什麼】呼叫端未獲授權存取此資料域。"
-        "【為什麼這麼做】在進入查詢前先執行確定性權限攔截，確保企業資料治理邊界不被 AI 繞過。"
+        "[What] The caller is not authorized to access this data domain. "
+        "[Why] Enforces deterministic access-control checks before query execution so AI cannot bypass governance boundaries."
     ),
 }
 
 AST_TOOLTIPS: dict[str, str] = {
     "VALID": (
-        "【做什麼】SQL 已通過 SQLGlot 語法樹（AST）解析，符合唯讀、白名單、無 1:N Fanout 且屬於標準結構化查詢。"
-        "【為什麼這麼做】用確定性程式規則而非 Prompt 祈禱來保證安全，確保進入執行階段的 SQL 100% 可稽核。"
+        "[What] SQL passed SQLGlot AST inspection: read-only, allowlisted tables only, no 1:N fanout, and within the structured query subset. "
+        "[Why] Guarantees safety with deterministic parser rules rather than prompt-based hope, ensuring 100% auditable queries."
     ),
     "REQUIRES_AE_REVIEW": (
-        "【做什麼】SQL 本身是合法安全的唯讀查詢（可直接在沙盒執行），但含進階自訂公式（除法、Window Function、CTE）或風險提示，需 Analytics Engineer 審核。"
-        "【為什麼這麼做】控制平面不亂亮假綠燈——允許探索看數，但提醒在正式 Promote 進 dbt 前必須由 AE 覆核商業公式。"
+        "[What] SQL is a safe read-only sandbox query, but uses custom expressions (division, window functions, CTEs) or flagged risks requiring Analytics Engineer review. "
+        "[Why] Never shows a false green badge—allows exploratory preview while requiring AE sign-off before promoting to dbt."
     ),
     "BLOCKED": (
-        "【做什麼】SQL 違反確定性安全規則（寫入語法、未授權表、或 1:N Join Fanout 金額膨脹風險），已強制攔截禁止執行。"
-        "【為什麼這麼做】在查詢碰到資料庫之前就擋掉破壞性操作與靜默算錯帳的風險，守住企業資料可信度。"
+        "[What] SQL violated deterministic safety rules (write statements, unapproved tables, or 1:N join fanout inflation) and was blocked. "
+        "[Why] Stops destructive operations and silent miscalculations before the query ever touches the database."
     ),
 }
 
@@ -515,7 +516,7 @@ def _render_sidebar(db_url: str, state: dict[str, Any]) -> str:
             index=list(GEMINI_MODEL_OPTIONS).index(
                 st.session_state.get("selected_gemini_model", DEFAULT_GEMINI_MODEL)
             ),
-            help="優先使用所選模型；若遇 Google 503/429 尖峰限流，自動依序降級嘗試 3.8 → 3.7 → 3.6 → 3.5 → 3.5-flash-lite（全數紀錄於 Langfuse）。",
+            help="Uses the selected model first; on transient Google 503/429 rate limits, automatically cascades through 3.8 -> 3.7 -> 3.6 -> 3.5 -> 3.5-flash-lite (all logged in Langfuse).",
         )
         st.session_state["selected_gemini_model"] = selected_model
         st.caption(
@@ -554,7 +555,7 @@ def _render_sidebar(db_url: str, state: dict[str, Any]) -> str:
         if st.button(
             "🔄 Reset Live Neon (Day 0)",
             use_container_width=True,
-            help="清空並還原 Neon 雲端測試表回 Day 0 初始狀態（120 位客戶、520 筆訂單、初始 SCD2 快照），清除隔離表與髒資料。",
+            help="Reset Neon demo tables back to Day 0 baseline (120 customers, 520 orders, initial SCD2 snapshot) and clear audit/dirty rows.",
         ):
             with st.spinner("Resetting Neon schemas to clean Day 0 baseline..."):
                 res = reset_demo(db_url)
@@ -586,34 +587,34 @@ def _render_nav_bar() -> str:
 
 SCENARIO_NARRATIVES: dict[int, dict[str, str]] = {
     0: {
-        "what": "初始化 Jaffle Shop 2025 上半年（H1）基準資料（120 位客戶、520 筆訂單），並以真正的 dbt Core 建立 Silver、SCD Type 2 初始快照與 Gold 正式表。",
-        "how": "依序執行 `dbt snapshot` → `dbt run`（建 candidate 表）→ `dbt test --store-failures` → 全部通過後才發布 `dbt_gold.fct_orders_dbt` 與 `mart_scd_comparison`。",
-        "why": "所有商業報表與 AI 查詢都從乾淨、經過契約驗證的 Single Source of Truth 起步，避免直接掃描未清洗的原始表。",
-        "stakeholder": "業務與管理層拿到的起始數字 100% 經過唯一性、非空與外鍵檢核，且後續所有變更都能追溯版本。",
+        "what": "Initialize the Jaffle Shop H1 2025 baseline (120 customers, 520 orders) and build Silver, initial SCD Type 2 snapshots, and Gold tables using real dbt Core.",
+        "how": "Run `dbt snapshot` -> `dbt run` (candidate table) -> `dbt test --store-failures` -> publish `dbt_gold.fct_orders_dbt` and `mart_scd_comparison` only after all tests pass.",
+        "why": "Every BI dashboard and AI query starts from a clean, contract-verified Single Source of Truth instead of scanning uncleaned raw tables.",
+        "stakeholder": "Business and leadership start from numbers 100% verified for uniqueness, non-null constraints, and foreign-key integrity, with full version history.",
     },
     5: {
-        "what": "第 5 天上游正常湧入 25 筆新訂單（2025-07-01 ~ 07-05），需要例行更新正式 Gold 報表。",
-        "how": "執行真實 **Write-Audit-Publish (WAP)**：先 `dbt run --select candidate_fct_orders` 建候選表，再跑 `dbt test --select candidate_fct_orders --store-failures`（`not_null`、`unique`、`relationships`、`dbt_utils.expression_is_true`），全綠後才發布到 `fct_orders_dbt`。",
-        "why": "把「建表」跟「發布」拆開——只有驗證通過的候選表才允許覆蓋正式表，防止任何壞資料偷渡進 BI。",
-        "stakeholder": "業務每天早上打開 Power BI / Lightdash 看到最新數字，同時獲得自動化品質保證，不需要人工對帳確認。",
+        "what": "Day 5 brings a normal batch of 25 new upstream orders (2025-07-01 to 2025-07-05) requiring a routine refresh of the production Gold table.",
+        "how": "Execute real **Write-Audit-Publish (WAP)**: run `dbt run --select candidate_fct_orders`, then `dbt test --select candidate_fct_orders --store-failures` (`not_null`, `unique`, `relationships`, `dbt_utils.expression_is_true`), publishing `fct_orders_dbt` only when green.",
+        "why": "Separating build from publish ensures only validated candidate tables can overwrite production, keeping corrupt rows out of BI.",
+        "stakeholder": "Stakeholders open Power BI / Lightdash every morning to fresh numbers backed by automated quality gates—no manual reconciliation needed.",
     },
     10: {
-        "what": "第 10 天有 15 位原本是 `Standard` 的高潛力客戶正式升級為 `VIP`（部分同時跨區異動），上游 ERP 直接覆蓋最新狀態，並產生升級後的新訂單。",
-        "how": "執行真實 **`dbt snapshot`（SCD Type 2, `strategy='timestamp'`）**：自動把舊版本的 `dbt_valid_to` 填上 `2025-07-10` 關閉生效，再插入 `VIP` 新版本（`dbt_valid_to = NULL`），並重建 `mart_scd_comparison`。",
-        "why": "如果只做覆蓋（SCD Type 1），2025 上半年那 15 位客戶買的 `$7,474.5` 會被「溯及既往」偷算到 VIP 頭上，導致歷史報表憑空失真！",
-        "stakeholder": "財務、行銷與管理層在回顧去年或上季各客群業績時，數字永遠維持當時的歷史真相（Point-in-Time Accuracy），不會因為今天客戶升級就讓歷史財報對不上帳。",
+        "what": "On Day 10, 15 high-potential `Standard` customers upgrade to `VIP` (some with region changes). Upstream ERP overwrites their current status and new post-upgrade orders arrive.",
+        "how": "Run real **`dbt snapshot` (SCD Type 2, `strategy='timestamp'`)**: closes old rows with `dbt_valid_to = 2025-07-10`, inserts new `VIP` versions (`dbt_valid_to = NULL`), and rebuilds `mart_scd_comparison`.",
+        "why": "A naive overwrite (SCD Type 1) would retroactively attribute `$7,474.50` of H1 2025 orders to `VIP`, silently distorting historical segment performance!",
+        "stakeholder": "Finance, marketing, and leadership always see point-in-time historical truth when reviewing prior quarters—customer upgrades never rewrite past financial reports.",
     },
     15: {
-        "what": "第 15 天上游系統異常，送進 5 筆髒資料（2 筆重複 `order_id`、2 筆負數金額、1 筆 `NULL customer_id`）。",
-        "how": "執行真實 **`dbt test --select candidate_fct_orders --store-failures`**：3 項 dbt 測試立即 FAIL，dbt **自動把違規列寫進 `dbt_dev_dbt_test__audit.*` 隔離表**，並跳過 `fct_orders_dbt` 發布——正式 Gold 維持在 **Last-Known-Good（昨日最後可信版本）**！",
-        "why": "絕不在 SQL 裡偷寫 `ROW_NUMBER() = 1` 硬吞或讓殘缺資料直接覆蓋正式表（\"A transformation should not resolve an ambiguity it is not authorized to resolve\"）。",
-        "stakeholder": "1) 老闆的 BI 看板**不會突然炸掉或算錯帳**（維持可控的 LKG）；2) 分析師直接拿 `dbt_test__audit` 隔離清冊找業務確認「負數金額是上游 Bug 還是新上線的退款規則」，把商業決定權還給業務。",
+        "what": "On Day 15, an upstream glitch injects 5 dirty rows (2 duplicate `order_id`s, 2 negative amounts, and 1 `NULL customer_id`).",
+        "how": "Execute real **`dbt test --select candidate_fct_orders --store-failures`**: 3 dbt tests fail immediately, dbt writes offending rows into **`dbt_dev_dbt_test__audit.*`** quarantine tables, and skips publishing `fct_orders_dbt`—preserving production Gold at **Last-Known-Good (LKG)**!",
+        "why": "Never silently mask duplicates with `ROW_NUMBER() = 1` or overwrite production with broken rows ('A transformation should not resolve an ambiguity it is not authorized to resolve').",
+        "stakeholder": "1) Executive BI dashboards stay online with trusted LKG data instead of crashing or showing wrong numbers; 2) Analysts bring the exact `dbt_test__audit` failure rows to stakeholders to confirm whether negative amounts are a bug or a new refund rule.",
     },
     20: {
-        "what": "第 20 天有工程師開了一支 PR，無意間把 `realized_revenue` 的 `WHERE status = 'Completed'` 移除，導致未付款（`Pending`）與退貨（`Returned`）訂單全被算進實收營收。",
-        "how": "在 `ci_pr` 以同一批訂單比對欄位、型別和營收。dbt 業務規則測試檢查每筆訂單的已實現營收。恢復 Completed 條件後可重跑驗證。",
-        "why": "資料型別維持一致時，KPI 差額仍能顯示影響幅度。逐筆檢查營收規則能找出總額比對可能漏掉的錯誤。",
-        "stakeholder": "用實算差額和失敗紀錄說明影響。正式 KPI 口徑變更需要經資料負責人審核。",
+        "what": "On Day 20, a PR accidentally removes `WHERE status = 'Completed'` from `realized_revenue`, causing `Pending` and `Returned` orders to inflate realized revenue.",
+        "how": "Compare columns, types, and revenue in `ci_pr` against the exact same orders. A dbt business-rule test checks per-order realized revenue; restoring the `Completed` guard allows a clean rerun.",
+        "why": "Even when schema contracts pass 100%, KPI data diffing and row-level business-rule tests catch silent semantic drift.",
+        "stakeholder": "Shows concrete dollar impact and failing dbt test evidence to reviewers; official KPI changes require explicit Data Owner sign-off.",
     },
 }
 
@@ -629,35 +630,35 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
         (
             "0",
             "🔄 Day 0 Reset Baseline",
-            "【重置基準】建立乾淨 Day 0 基線（120 位客戶、520 筆訂單、初始 SCD2 快照）。",
+            "[Reset Baseline] Initialize a clean Day 0 baseline (120 customers, 520 orders, initial SCD2 snapshot).",
             reset_demo,
             "Running real `dbt build` (Day 0 baseline) on Neon (~10s)...",
         ),
         (
             "5",
             "✅ Day 5 Normal Refresh",
-            "【正常刷新 · 真 dbt WAP】寫入 25 筆新訂單 → dbt build + test 全綠 → 發布 fct_orders_dbt。",
+            "[Normal Refresh - Real dbt WAP] Load 25 new orders -> dbt build + test pass -> publish fct_orders_dbt.",
             run_day5_normal_refresh,
             "Running real `dbt build -s candidate_fct_orders --store-failures` on Neon (~10s)...",
         ),
         (
             "10",
             "🧬 Day 10 SCD Type 2",
-            "【客戶異動 · 真 dbt snapshot】15 位 Standard 客戶升級 VIP → dbt snapshot（SCD Type 2）並重建 mart_scd_comparison。",
+            "[Customer Change - Real dbt snapshot] 15 Standard customers upgrade to VIP -> dbt snapshot (SCD Type 2) & rebuild mart_scd_comparison.",
             run_day10_scd_type2,
             "Running real `dbt snapshot` (SCD Type 2) & rebuilding `mart_scd_comparison` on Neon (~12s)...",
         ),
         (
             "15",
             "🛡️ Day 15 Dirty Data WAP",
-            "【髒資料攔截 · 真 dbt --store-failures】注入 5 筆壞資料 → dbt test 失敗自動寫入 dbt_dev_dbt_test__audit 隔離表 → 保留 LKG。",
+            "[Dirty Data Gate - Real dbt --store-failures] Inject 5 dirty rows -> dbt test fails, stores failures in dbt_dev_dbt_test__audit, preserves LKG.",
             run_day15_dirty_data_wap,
             "Injecting dirty rows & running real `dbt build --store-failures` on Neon (~10s)...",
         ),
         (
             "20",
             "🚨 Day 20 Semantic Drift CI",
-            "【CI 攔截語意飄移】移除 Completed 條件，核對 schema、營收差額與 dbt 業務規則，然後修正重跑。",
+            "[CI Semantic Drift Gate] Remove Completed filter, compare schema, revenue delta, and dbt business rule, then repair and rerun.",
             run_day20_semantic_drift_ci,
             "Running the simulated CI checks and dbt revenue test on Neon...",
         ),
@@ -705,7 +706,7 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
                 f"▶ Live Re-run Day {current_day} on Neon",
                 key=f"live_rerun_day_{current_day}",
                 use_container_width=True,
-                help="真的現場對 Neon PostgreSQL 執行一次 dbt Core（約 10 秒），驗證非靜態假資料。",
+                help="Execute real dbt Core live against Neon PostgreSQL (~10s) to verify live execution beyond static snapshots.",
             ):
                 with st.spinner(live_spinner):
                     st.session_state["last_timeline_result"] = live_fn(db_url)
@@ -757,9 +758,9 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
             if narr and latest["event_type"] not in ("DAY15_DIRTY_DATA_WAP_RECOVERED", "DAY20_SEMANTIC_DRIFT_REPAIR"):
                 n1, n2 = st.columns(2)
                 with n1:
-                    st.info(f"**📌 發生了什麼事（What Happened）**\n\n{narr['what']}\n\n**🛠️ dbt 怎麼解決（How dbt Solved It）**\n\n{narr['how']}")
+                    st.info(f"**📌 What Happened**\n\n{narr['what']}\n\n**🛠️ How dbt Solved It**\n\n{narr['how']}")
                 with n2:
-                    st.success(f"**🧠 為什麼這麼做（Why This Architecture）**\n\n{narr['why']}\n\n**💼 對 Stakeholder 的影響與好處**\n\n{narr['stakeholder']}")
+                    st.success(f"**🧠 Why This Architecture**\n\n{narr['why']}\n\n**💼 Stakeholder Impact**\n\n{narr['stakeholder']}")
 
             if details.get("dbt_commands"):
                 st.code("\n".join(details["dbt_commands"]), language="bash")
@@ -851,6 +852,26 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
         else:
             st.info("No dbt test audit failures stored. Click **🛡️ Day 15 Dirty Data WAP** to trigger real `dbt test --store-failures`.")
 
+    with st.container(border=True):
+        dl_l, dl_r = st.columns([3.0, 1.0])
+        dl_l.markdown("#### 🗺️ Interactive Two-Lane Governance Architecture (Day 15 WAP + Day 20 CI)")
+        dl_l.caption(
+            "Self-contained two-lane architecture workflow covering **Lane 1: Day 20 CI Semantic Drift Gate** "
+            "and **Lane 2: Day 15 Runtime WAP & Publication Freshness**, observed independently by Elementary OSS."
+        )
+        if QUALITY_GATES_DIAGRAM_PATH.exists():
+            diagram_html = QUALITY_GATES_DIAGRAM_PATH.read_text(encoding="utf-8")
+            dl_r.download_button(
+                "⬇️ Download HTML",
+                data=diagram_html,
+                file_name="workbench-quality-gates.html",
+                mime="text/html",
+                use_container_width=True,
+            )
+            components.html(diagram_html, height=720, scrolling=True)
+        else:
+            st.error(f"Missing workflow diagram artifact: {QUALITY_GATES_DIAGRAM_PATH}")
+
 
 def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
     st.subheader("Explore → Candidate Governed Query (v1 → v2) → SQLGlot AST Security Gate")
@@ -865,8 +886,8 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
         with h_left:
             st.markdown(
                 '<div class="erp-card-title" '
-                'title="【做什麼】與 AI 顧問進行多輪商業假設對齊，並先跑 0–2 條唯讀 Query Evidence 直接查證 Neon 真實數據。'
-                '【為什麼這麼做】把 AI 探索接進治理閉環的第一步：先用真實資料驗證方向與口徑，再收斂成正式候選 SQL，避免一開始就盲目建表。" '
+                'title="[What] Align business hypotheses with the AI consultant across turns and run 0-2 read-only Query Evidence checks on live Neon data. '
+                '[Why] Grounds AI exploration in real warehouse evidence before converging on a candidate SQL or building a new dbt model." '
                 'style="cursor:help;">1. Business Consultation & Intent Framing '
                 '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
                 unsafe_allow_html=True,
@@ -879,7 +900,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
             if st.button(
                 "✨ New Conversation",
                 use_container_width=True,
-                help="清空目前對話、候選查詢（v1/v2）與 Security Gate 狀態，開始全新分析。",
+                help="Clear the current chat, candidate query (v1/v2), and Security Gate state to start a fresh analysis.",
             ):
                 st.session_state["chat_messages"] = []
                 st.session_state["evidence_history"] = []
@@ -898,7 +919,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
         if st.button(
             "💡 Across our customer tiers, which segment drives the most revenue, and does it come from bigger baskets or more frequent orders?",
             use_container_width=True,
-            help="一鍵送出單一 Grain 商業探索問題，體驗完整的『AI 證據查詢 → 候選 SQL 治理 → AST 安全閘門 → dbt Contract 與 BI 語意層』閉環。",
+            help="Send a single-grain exploratory business question to experience the full loop: AI Query Evidence -> Candidate SQL -> AST Security Gate -> dbt Contract & BI Semantic YAML.",
         ):
             preset_question = (
                 "Across our customer tiers, which segment drives the most revenue, "
@@ -949,7 +970,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
             "💬 Ask AI Consultant",
             type="primary",
             use_container_width=True,
-            help="執行兩段式證據諮詢（與 ERP 相同）：顧問提議唯讀 SQL → 實查 Neon → 結合真實數據提出商業假設並顯示 Query Evidence。",
+            help="Run the 2-step evidence consultation: the consultant proposes read-only SQL, queries Neon, and synthesizes hypotheses with Query Evidence.",
         ) or preset_question:
             q_text = (preset_question or user_q).strip()
             if not q_text:
@@ -1086,7 +1107,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
         if a2.button(
             draft_btn_label,
             use_container_width=True,
-            help="起草或迭代微調候選 SQL（已有 v1 時輸入修改意見即可帶入 previous_candidate 升級成 v2），並自動偵測語意缺口。",
+            help="Draft or iteratively refine candidate SQL (if v1 exists, your feedback upgrades it to v2 via previous_candidate) and detect semantic gaps.",
         ):
             if not st.session_state["chat_messages"] and not user_q.strip():
                 st.warning("Ask a business question first before drafting a governed query.")
@@ -1198,8 +1219,8 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
             with top_l:
                 st.markdown(
                     f'<div class="erp-card-title" '
-                    f'title="【做什麼】將前一步探索收斂為唯一 1 條單一 Grain（顆粒度）的候選 SQL，附上白話說明、前提假設與初步 AST 驗證（支援 v1 → v2 微調）。'
-                    f'【為什麼這麼做】正式 dbt 資產必須有明確單一 Grain 與透明口徑，這個關卡讓業務與分析師在執行與建表前先對齊商業邏輯。" '
+                    f'title="[What] Single-grain candidate SQL with plain-language summary, assumptions, and AST check (supports v1 -> v2). '
+                    f'[Why] Aligns business logic and grain before running or materializing." '
                     f'style="cursor:help;">Candidate Governed Query '
                     f'<span style="color:#64748b;font-size:0.85rem;">ⓘ</span> &nbsp;{_pill(f"v{cand.version}", "blue")}</div>'
                     f'<div class="erp-card-sub">{html.escape(cand.title or "Governed Analytical Candidate")}</div>',
@@ -1242,7 +1263,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
             if btn_l.button(
                 "Continue Free Consultation",
                 use_container_width=True,
-                help="先不送進 Security Gate，繼續在上方輸入框微調需求（按 Refine Candidate 會升級成下一版本）。",
+                help="Keep refining in the input box above before sending to the Security Gate (clicking Refine Candidate advances to the next version).",
             ):
                 st.info("Type your refinement in the input box above and click **Refine Candidate** to upgrade to the next version.")
 
@@ -1252,7 +1273,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                 type="primary",
                 use_container_width=True,
                 disabled=not bool(cand.sql),
-                help="核准候選方向並送進下方 SQLGlot AST Security Gate 進行安全驗證與唯讀執行。",
+                help="Approve the candidate direction and send it to the SQLGlot AST Security Gate below for deterministic validation and read-only execution.",
             ):
                 st.session_state["sent_to_gate"] = True
                 st.rerun()
@@ -1264,8 +1285,8 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                 gl, gr = st.columns([3, 1])
                 gl.markdown(
                     '<div class="erp-card-title" '
-                    'title="【做什麼】依據 dbt Metadata Catalog 與 SQL AST，自動將此查詢歸類為 7 種治理狀態之一（如重用既有指標、新增語意指標或缺少資料源）。'
-                    '【為什麼這麼做】讓控制平面自動決定治理路徑：能重用就重用、缺指標就 Promote 進 dbt/Lightdash、缺資料源就開 dlt 提案，不讓野 SQL 失控蔓延。" '
+                    'title="[What] Classifies the query into 1 of 7 governance states using the dbt Catalog and SQL AST. '
+                    '[Why] Routes to metric reuse, dbt/BI promotion, or dlt ingestion instead of ad-hoc SQL sprawl." '
                     'style="cursor:help;">Semantic Gap Classification '
                     '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
                     unsafe_allow_html=True,
@@ -1304,7 +1325,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                 "🛡️ Validate, Confirm & Execute (Read-Only)",
                 type="primary",
                 use_container_width=True,
-                help="【強制單鍵安全流程】先跑 SQLGlot AST 安全驗證（擋寫入/未授權表/1:N Fanout/平均數的平均）→ 通過即自動簽核最新 spec_hash → 在 Neon READ ONLY 沙盒執行回傳真實預覽（無法繞過 AST 驗證）。",
+                help="[Mandatory 1-click safety flow] Runs SQLGlot AST validation (blocks writes, unapproved tables, 1:N fanout, average-of-averages) -> binds spec_hash -> executes in a READ ONLY Neon sandbox.",
             ):
                 base_spec = st.session_state.get("active_spec") or QuerySpec(
                     spec_id="qs_manual_001",
@@ -1369,7 +1390,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
             if g_repair.button(
                 "🔧 Auto-Repair (Bounded)",
                 use_container_width=True,
-                help=f"有界自動修復（最多 2 次嘗試）：當 SQL 驗證或執行報錯時，呼叫 {DEFAULT_GEMINI_MODEL} 修復並自動重過 AST 安全閘門與 Neon EXPLAIN，顯示修復前後 SQL Diff。",
+                help=f"Bounded auto-repair (max 2 attempts): when SQL validation or execution fails, calls {DEFAULT_GEMINI_MODEL} to fix and re-verify via AST gate and Neon EXPLAIN with a SQL diff.",
             ):
                 err_ctx = st.session_state.get("last_exec_error") or (
                     "; ".join(val.messages) if (val is not None and val.messages) else "Syntax or schema error in SQL"
@@ -1457,7 +1478,7 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                     "🚀 Promote to Build →",
                     type="primary",
                     use_container_width=True,
-                    help="一鍵帶著已驗證的 QuerySpec、spec_hash 與預覽結果自動切換到 3️⃣ Build 頁籤升格成 dbt Gold 資產！",
+                    help="Carry the validated QuerySpec, spec_hash, and preview directly into 3️⃣ Build to promote it into a governed dbt Gold asset.",
                 ):
                     st.session_state["active_tab"] = NAV_TABS[2]
                     st.rerun()
@@ -1468,8 +1489,8 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
         cat_l, cat_r = st.columns([2.5, 1.5])
         cat_l.markdown(
             '<div class="erp-card-title" '
-            'title="【做什麼】直接瀏覽與搜尋 dbt 已治理的 Gold 表、欄位與認證指標，並一鍵開啟官方 dbt Docs 檢視完整血緣 DAG。'
-            '【為什麼這麼做】讓探索者與 AI 共用同一份 dbt Metadata Catalog（Single Source of Truth），不重造血緣圖工具，直接串接原生 dbt Docs。" '
+            'title="[What] Browse and search governed dbt Gold tables, columns, and certified metrics, and open official dbt Docs for the full lineage DAG. '
+            '[Why] Grounds both users and AI in the same dbt Metadata Catalog (Single Source of Truth) without reinventing lineage tooling." '
             'style="cursor:help;">🔍 Live dbt Metadata Catalog & Lineage '
             '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
             unsafe_allow_html=True,
@@ -1595,7 +1616,7 @@ def _render_tab3_build() -> None:
         if st.button(
             "Build dbt / Data Contract / Lightdash & Run Isolated Validation",
             type="primary",
-            help="同步產出 dbt Gold SQL（自動轉 {{ ref(...) }}）、Enforced Data Contract (schema.yml)、Lightdash Semantic YAML，並執行隔離契約測試。",
+            help="Generate dbt Gold SQL (with {{ ref(...) }}), an enforced Data Contract (schema.yml), and Lightdash Semantic YAML, then run isolated contract validation.",
         ):
             grain_cols = [g.strip() for g in grain_input.split(",") if g.strip()]
             if not grain_cols:
@@ -1669,8 +1690,8 @@ def _render_tab3_build() -> None:
             with st.container(border=True):
                 st.markdown(
                     '<div class="erp-card-title" '
-                    'title="【做什麼】將通過沙盒驗證的探索 SQL 自動轉譯為標準 dbt Gold Model：剝除探索用 ORDER BY / LIMIT，並將上游表名改寫為 {{ ref(...) }}。'
-                    '【為什麼這麼做】把一次性 AI 探索沉澱成可版本控管、具完整 DAG 血緣的正式資料資產，Merge 後直接納入 dbt 原生 manifest.json 管理。" '
+                    'title="[What] Translates sandbox-validated SQL into a standard dbt Gold model by stripping exploratory ORDER BY/LIMIT and rewriting upstream tables to {{ ref(...) }}. '
+                    '[Why] Converts one-off exploration into a version-controlled, lineage-tracked dbt asset managed in manifest.json after merge." '
                     'style="cursor:help;">dbt Model (.sql) '
                     '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
                     unsafe_allow_html=True,
@@ -1680,8 +1701,8 @@ def _render_tab3_build() -> None:
             with st.container(border=True):
                 st.markdown(
                     '<div class="erp-card-title" '
-                    'title="【做什麼】自動生成開啟 contract.enforced: true 的 dbt schema.yml，鎖定所有輸出欄位型別、主鍵 not_null/unique 測試與 spec_hash 追溯元資料。'
-                    '【為什麼這麼做】作為治理控制平面的核心契約——強制資料庫在建表階段就擋下型別破壞與空值異常，不讓壞資料流入下游 BI。" '
+                    'title="[What] Generates a dbt schema.yml with contract.enforced: true, locking column data types, primary-key not_null/unique tests, and spec_hash traceability. '
+                    '[Why] Enforces database-level schema contracts at build time so breaking types or nulls never reach downstream BI." '
                     'style="cursor:help;">Enforced Data Contract (schema.yml) '
                     '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
                     unsafe_allow_html=True,
@@ -1708,7 +1729,7 @@ def _render_tab4_lightdash() -> None:
             unsafe_allow_html=True,
         )
         hl.caption(
-            f"本控制平面可適配任何 BI 軟體（Power BI `.tmdl`、Looker `.lkml`、Tableau、Lightdash），此處以 **Lightdash** 為例示範即時串接。 · {ld_status['message']}"
+            f"This control plane is BI-agnostic (Power BI `.tmdl`, Looker `.lkml`, Tableau, Lightdash), shown here with **Lightdash** as an example. · {ld_status['message']}"
         )
 
         status_label = ld_status["lightdash_status"]
@@ -1734,15 +1755,15 @@ def _render_tab4_lightdash() -> None:
         with st.container(border=True):
             st.markdown(
                 '<div class="erp-card-title" '
-                'title="【做什麼】依據驗證後的 dbt Gold Model，自動產出可適配任何 BI 軟體的語意層定義（此處以 Lightdash Semantic YAML 為例，自動定義 dimensions 與可加總的 metrics 聚合方式）。'
-                '【為什麼這麼做】把『資料品質契約（schema.yml）』與『BI 展示語意層』徹底解耦——資產本身由 dbt 原生 manifest.json 管理（企業 Multi-BI 階段可對接 OpenMetadata / DataHub），換用 Power BI（.tmdl）或 Looker（.lkml）時只需切換下游輸出器，不需重寫治理層。" '
+                'title="[What] Generates BI-agnostic semantic YAML from the validated dbt Gold model (e.g. Lightdash dimensions and additive metrics). '
+                '[Why] Decouples data contracts (schema.yml) from BI presentation so swapping Power BI (.tmdl) or Looker (.lkml) never rewrites governance." '
                 'style="cursor:help;">Generated Lightdash Semantic YAML '
                 '<span style="color:#64748b;font-size:0.85rem;">ⓘ</span></div>',
                 unsafe_allow_html=True,
             )
             st.caption(
-                "適配任何 BI 軟體的解耦語意輸出，此處以 Lightdash 為例（Power BI 可輸出 `.tmdl`、Looker 可輸出 `.lkml`；"
-                "資產元資料於 PR Merge 後由 dbt 原生 `manifest.json` 統一管理）。"
+                "BI-agnostic decoupled semantic output, shown here with Lightdash as an example (Power BI `.tmdl` or Looker `.lkml` supported; "
+                "asset metadata is governed in dbt `manifest.json` after PR merge)."
             )
             st.code(bundle.lightdash_yaml, language="yaml")
     else:
@@ -1769,7 +1790,7 @@ def _render_tab5_review_release() -> None:
             if st.button(
                 "📦 Generate / Submit Draft PR Bundle",
                 type="primary",
-                help="打包三份檔案成單一 Draft PR（若 Secrets 有設 GITHUB_TOKEN 與 AE_GITHUB_REPO 則實際開出 GitHub Draft PR，否則產生完整 DRY_RUN_BUNDLE 預覽）。",
+                help="Bundle all three artifacts into a single Draft PR (opens a real GitHub Draft PR when GITHUB_TOKEN and AE_GITHUB_REPO are configured; otherwise renders a complete DRY_RUN_BUNDLE preview).",
             ):
                 val_summary = "\n".join(
                     f"- {'PASS' if c['passed'] else 'FAIL'} `{c['check']}`: {c['detail']}" for c in (checks or [])
@@ -1830,7 +1851,7 @@ def _render_tab5_review_release() -> None:
             if st.button(
                 "🔌 Propose dlt Ingestion Contract",
                 use_container_width=True,
-                help="檢查連接器是否在白名單中；合法則生成宣告式 dlt Python scaffold 與 Bronze 資料契約，非法則 Fail-Loud 攔截。",
+                help="Verify the connector against the allowlist; generates a declarative dlt Python scaffold and Bronze contract if approved, or fails loud if disallowed.",
             ):
                 prop = propose_source_ingestion(
                     source_type=src_type,
