@@ -1,6 +1,8 @@
-# AI Analytics Workbench
+# AI Analytics Workbench & Data Governance Lab POC
 
 ### An Analytics Requirements & Governance Copilot
+
+> **Proof of concept (POC) for demonstration and evaluation only.** The public Streamlit app runs in a dedicated demo environment. Production use is out of scope.
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg?logo=python)](pyproject.toml)
 [![dbt Core](https://img.shields.io/badge/Data%20Foundation-dbt%20Core%20%2B%20Neon%20PostgreSQL-FF694B)](examples/jaffle_dbt)
@@ -19,7 +21,7 @@ AI Analytics Workbench connects **business exploration** with **Analytics Engine
 
 ### Explore the project
 
-- **[Live interactive Workbench (Streamlit Cloud)](https://hsedemo.streamlit.app/)**
+- **[Interactive Workbench POC (Streamlit Cloud)](https://hsedemo.streamlit.app/)**
 - [Elementary data observability report](https://shin7965977.github.io/lakehouse-cockpit-core/elementary_report.html)
 - [dbt Docs & lineage DAG](https://shin7965977.github.io/lakehouse-cockpit-core/dbt_docs_static.html)
 
@@ -33,7 +35,7 @@ AI Analytics Workbench connects **business exploration** with **Analytics Engine
 2. [What makes the Workbench different](#2-what-makes-the-workbench-different)
 3. [End-to-end workflow and example](#3-end-to-end-workflow-and-example)
 4. [Architecture and trust boundaries](#4-architecture-and-trust-boundaries)
-5. [Live demo and technical evidence](#5-live-demo-and-technical-evidence)
+5. [POC demo and technical evidence](#5-poc-demo-and-technical-evidence)
 6. [Integrations, not reinventions](#6-integrations-not-reinventions)
 7. [Implementation status and limitations](#7-implementation-status-and-limitations)
 8. [Quick start and verification](#8-quick-start-and-verification)
@@ -194,11 +196,11 @@ SCD2, quarantine, and data diffs are **reference patterns and validation evidenc
 
 ---
 
-## 5. Live demo and technical evidence
+## 5. POC demo and technical evidence
 
 ### Demo links
 
-- [Streamlit Workbench](https://hsedemo.streamlit.app/)
+- [Streamlit Workbench POC](https://hsedemo.streamlit.app/)
 - [Elementary report](https://shin7965977.github.io/lakehouse-cockpit-core/elementary_report.html)
 - [dbt Docs and lineage](https://shin7965977.github.io/lakehouse-cockpit-core/dbt_docs_static.html)
 
@@ -206,7 +208,7 @@ SCD2, quarantine, and data diffs are **reference patterns and validation evidenc
 
 ### Quick-Start Walkthrough for Visitors & Interviewers (2 Guided Tracks)
 
-Open the [Streamlit Workbench](https://hsedemo.streamlit.app/) and follow either 3-minute track:
+Open the [Streamlit Workbench POC](https://hsedemo.streamlit.app/) and follow either 3-minute track:
 
 #### Track 1 · From AI Exploration to Governed dbt & BI Asset (`Tab 2 → Tab 5`)
 1. **Step 1 (`Tab 2 - Explore & Security Gate`)**: Click the 1-click preset business question (*"Across our customer tiers, which segment drives the most revenue..."*) to inspect the AI consultant's initial hypothesis and read-only **Query Evidence** executed against Neon.
@@ -216,7 +218,7 @@ Open the [Streamlit Workbench](https://hsedemo.streamlit.app/) and follow either
 5. **Step 5 (`Tab 5 - Review & Release`)**: Inspect the **Auditable Draft PR Bundle** (changed files, validation evidence, and rollback notes) for Analytics Engineer sign-off.
 
 #### Track 2 · Data Quality & CI Governance Gates (`Tab 1: Day 15 & Day 20 → Tab 6`)
-1. **Day 15 (Runtime Dirty-Batch Gate & Freshness)**: Click **🛡️ Day 15 Dirty Data WAP** (or **▶ Live Re-run Day 15 on Neon**) to see duplicate/null `order_id`s fail `dbt test --store-failures`, quarantine offending rows in `dbt_dev_dbt_test__audit`, preserve production Gold at **Last-Known-Good (LKG)**, and flag `STALE` (>24h budget). In Live mode, click **Repair Day 15 and rerun checks** to verify publication and restored `FRESH` status.
+1. **Day 15 (Runtime Dirty-Batch Gate & Freshness)**: Click **🛡️ Day 15 Dirty Data WAP** (or **▶ Live Re-run Day 15 on Neon**) to see duplicate/null `order_id`s fail `dbt test --store-failures`, quarantine offending rows in `dbt_dev_dbt_test__audit`, preserve the demo's published Gold at **Last-Known-Good (LKG)**, and flag `STALE` (>24h budget). In Live mode, click **Repair Day 15 and rerun checks** to verify publication and restored `FRESH` status.
 2. **Day 20 (CI Semantic Drift Gate)**: Click **🚨 Day 20 Semantic Drift CI** (or **▶ Live Re-run Day 20 on Neon**) to see a PR that removes `WHERE status = 'Completed'` pass Schema Contract checks while failing `day20_realized_revenue_rule` (+25% revenue drift → **BLOCKED**). Click **Restore Completed rule and rerun Day 20** to verify return to baseline.
 3. **Visual Flow & Audit History**: Scroll to the bottom of **Tab 1** for the plain-language **Before → During → After** table and interactive two-lane workflow diagram, then open **Tab 6 (Observability)** to inspect the live Elementary OSS `fail → pass` execution history separately from frozen snapshots.
 

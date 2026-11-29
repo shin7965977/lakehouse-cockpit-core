@@ -1,6 +1,6 @@
-"""Standalone Public Streamlit Demo: AI Analytics Workbench & Data Governance Lab (Neon PostgreSQL).
+"""AI Analytics Workbench & Data Governance Lab POC on Streamlit Cloud.
 
-Full ERP-parity workflow in a single-company public Streamlit Cloud app:
+Analytics governance workflows in a dedicated Neon PostgreSQL demo environment:
   1. Governance Timeline (Day 0/5/10/15/20 on Live Neon: WAP, SCD Type 2, Quarantine/LKG, CI Semantic Drift)
   2. Explore & Security Gate (2-step Query Evidence, v1->v2 Candidate Refinement, SQLGlot AST Gate,
      Bounded Auto-Repair + SQL Diff, Live Catalog Search, 1-click Promote to Build)
@@ -74,6 +74,7 @@ from services.sql_repair import repair_sql_bounded
 from services.sql_validator import validate_and_reconcile_sql
 from services.warehouse_adapters import ExecutionResult, WarehouseAdapter, WarehouseAdapterError
 
+WORKBENCH_TITLE = "AI Analytics Workbench & Data Governance Lab POC"
 MAX_LLM_CALLS_PER_SESSION = 20
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_MODEL_OPTIONS = (
@@ -2044,11 +2045,16 @@ def _render_tab6_observability(db_url: str, catalog) -> None:
 
 def main() -> None:
     st.set_page_config(
-        page_title="AI Analytics Workbench & Data Governance Lab",
+        page_title=WORKBENCH_TITLE,
         page_icon="🏛️",
         layout="wide",
     )
     st.markdown(ERP_THEME_CSS, unsafe_allow_html=True)
+    st.title(f"🏛️ {WORKBENCH_TITLE}")
+    st.info(
+        "Proof of concept (POC) for demonstration and evaluation only. "
+        "This app runs in a dedicated demo environment. Production use is out of scope."
+    )
     _init_session_state()
     sync_langfuse_env(_resolve_secret)
 
@@ -2069,7 +2075,6 @@ def main() -> None:
     api_key = _render_sidebar(db_url, state)
     catalog = _cached_jaffle_catalog()
 
-    st.title("🏛️ AI Analytics Workbench & Data Governance Lab")
     st.caption(
         "Standardizing the workflow from ad-hoc exploration to governed dbt Data Contracts, "
         "SCD Type 2 snapshots, Write-Audit-Publish quality gates, CI Semantic Drift protection, and Draft PR release."
