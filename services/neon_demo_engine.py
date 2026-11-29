@@ -286,7 +286,7 @@ def _log_state(
     status: str,
     summary: str,
     details: dict[str, Any],
-) -> None:
+) -> int:
     cur.execute(
         """
         CREATE SCHEMA IF NOT EXISTS governance;
@@ -302,9 +302,11 @@ def _log_state(
         );
         INSERT INTO governance.pipeline_runs (run_day, sim_date, event_type, status, summary, details_json)
         VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING run_id
         """,
         (run_day, sim_date, event_type, status, summary, json.dumps(details, default=str)),
     )
+    return int(cur.fetchone()[0])
 
 
 def reset_demo(db_url: str | None = None) -> dict[str, Any]:
@@ -564,68 +566,128 @@ def run_day10_scd_type2(db_url: str | None = None) -> dict[str, Any]:
 
 
 def run_day15_dirty_data_wap(db_url: str | None = None) -> dict[str, Any]:
-    """Day 15: Inject dirty rows -> real `dbt test --store-failures` FAILS -> Gold preserved + audit tables populated."""
+    """Inject the Day 15 fixture, audit the candidate, and preserve published Gold."""
+    return _run_day15_wap(db_url, repair=False)
+
+
+def repair_day15_dirty_data_wap(db_url: str | None = None) -> dict[str, Any]:
+    """Remove the known Day 15 fixture, retest the candidate, and publish on success."""
+    return _run_day15_wap(db_url, repair=True)
+
+
+def _run_day15_wap(db_url: str | None, *, repair: bool) -> dict[str, Any]:
     sim_date = date(2025, 7, 15)
+    dirty_rows = [
+        (1001, 5, sim_date, "Completed", 420.00, 120.00),
+        (1002, 8, sim_date, "Completed", 180.00, 60.00),
+        (15001, 12, sim_date, "Completed", -350.00, 50.00),
+        (15002, 19, sim_date, "Completed", -95.00, 20.00),
+        (15003, None, sim_date, "Completed", 210.00, 70.00),
+    ]
 
-    with _connect(db_url) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*), ROUND(SUM(realized_revenue)::numeric, 2) FROM dbt_dev_dbt_gold.fct_orders_dbt")
-            lkg_count, lkg_rev = cur.fetchone()
-
-            cur.execute("DELETE FROM raw.raw_orders WHERE order_id IN (1001, 1002) AND order_date = %s", (sim_date,))
-            cur.execute("DELETE FROM raw.raw_orders WHERE order_id BETWEEN 15001 AND 15099 OR order_id IS NULL")
-
-            dirty_rows = [
-                (1001, 5, sim_date, "Completed", 420.00, 120.00),     # Duplicate PK
-                (1002, 8, sim_date, "Completed", 180.00, 60.00),      # Duplicate PK
-                (15001, 12, sim_date, "Completed", -350.00, 50.00),   # Negative order_total
-                (15002, 19, sim_date, "Completed", -95.00, 20.00),    # Negative order_total
-                (15003, None, sim_date, "Completed", 210.00, 70.00),  # NULL customer_id
-            ]
-            execute_values(cur, "INSERT INTO raw.raw_orders VALUES %s", dirty_rows)
-        conn.commit()
-
-    # Single real dbt WAP call: build candidate + test --store-failures -> DO NOT publish Gold!
-    all_passed, wap_checks = _invoke_dbt(
-        ["build", "--select", "candidate_fct_orders", "--store-failures"],
-        db_url,
-        tests_only=True,
-    )
-    failed_checks = [c for c in wap_checks if not c["passed"]]
-
-    with _connect(db_url) as conn:
-        with conn.cursor() as cur:
-            details = {
-                "dbt_commands": [
-                    "dbt run --select stg_orders candidate_fct_orders",
-                    "dbt test --select candidate_fct_orders --store-failures  # FAILED -> rows stored in dbt_dev_dbt_test__audit.*",
-                    "# SKIPPED: dbt run --select fct_orders_dbt  (Production Gold preserved at Last-Known-Good)",
-                ],
-                "injected_dirty_rows": len(dirty_rows),
-                "wap_checks": wap_checks,
-                "failed_check_count": len(failed_checks),
-                "published_to_gold": all_passed,
-                "lkg_preserved": not all_passed,
-                "lkg_order_count": int(lkg_count),
-                "lkg_realized_revenue": float(lkg_rev or 0.0),
-                "staleness_hours": 14,
-                "max_staleness_hours": 120,
-            }
-            _log_state(
-                cur,
-                run_day=15,
-                sim_date=sim_date,
-                event_type="DAY15_DIRTY_DATA_WAP_BLOCK",
-                status="DEGRADED_LKG",
-                summary=(
-                    f"Day 15 real `dbt test --store-failures` FAILED ({len(failed_checks)} failed dbt tests). "
-                    f"Production `dbt_gold.fct_orders_dbt` preserved at Last-Known-Good ({lkg_count} rows); offending rows auto-stored in `dbt_dev_dbt_test__audit`."
-                ),
-                details=details,
+    # Keep concurrent Day 15 actions from changing the candidate between audit and publish.
+    with closing(_connect(db_url)) as conn:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_lock(91015)")
+            if repair:
+                cur.execute(
+                    "SELECT status FROM governance.pipeline_runs WHERE run_day = 15 "
+                    "ORDER BY run_id DESC LIMIT 1"
+                )
+                latest = cur.fetchone()
+                if not latest or latest[0] != "DEGRADED_LKG":
+                    raise RuntimeError("Run the Day 15 dirty batch before repairing it.")
+            cur.execute(
+                "SELECT COUNT(*), ROUND(SUM(realized_revenue)::numeric, 2) "
+                "FROM dbt_dev_dbt_gold.fct_orders_dbt"
             )
-        conn.commit()
-    return {"run_day": 15, "sim_date": str(sim_date), "status": "DEGRADED_LKG", **details}
+            lkg_count, lkg_rev = cur.fetchone()
+            # Match only the injected demo fixture, including its nullable customer key.
+            execute_values(
+                cur,
+                """
+                DELETE FROM raw.raw_orders AS orders
+                USING (VALUES %s) AS fixture(
+                    order_id, customer_id, order_date, status, order_total, cost_total
+                )
+                WHERE (orders.order_id, orders.customer_id, orders.order_date,
+                       orders.status, orders.order_total, orders.cost_total)
+                   IS NOT DISTINCT FROM (
+                    fixture.order_id, fixture.customer_id, fixture.order_date,
+                    fixture.status, fixture.order_total, fixture.cost_total
+                )
+                """,
+                dirty_rows,
+            )
+            if not repair:
+                execute_values(cur, "INSERT INTO raw.raw_orders VALUES %s", dirty_rows)
 
+        checks = ["build", "--select", "candidate_fct_orders", "--store-failures"]
+        all_passed, wap_checks = _invoke_dbt(checks, db_url, tests_only=True)
+        failed_checks = [check for check in wap_checks if not check["passed"]]
+        if (not all_passed and not failed_checks) or (not repair and all_passed):
+            raise RuntimeError("Day 15 did not produce its expected candidate test results.")
+
+        publish = repair and all_passed and bool(wap_checks) and not failed_checks
+        commands = ["dbt " + " ".join(checks)]
+        if publish:
+            publish_args = ["run", "--select", "fct_orders_dbt", "mart_scd_comparison"]
+            published, publish_results = _invoke_dbt(publish_args, db_url)
+            if not published:
+                raise RuntimeError(f"Day 15 Gold publish failed: {publish_results}")
+            commands.append("dbt " + " ".join(publish_args))
+        else:
+            commands.append("# Gold publish skipped: candidate checks did not pass")
+
+        with conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as audit_cur:
+                failure_rows = [
+                    row for row in _fetch_dbt_audit_failures(audit_cur)
+                    if "candidate_fct_orders" in row["dbt_audit_table"]
+                ] if failed_checks else []
+            with conn.cursor() as cur:
+                if publish:
+                    _sync_gold_explore_views(cur)
+                cur.execute(
+                    "SELECT COUNT(*), ROUND(SUM(realized_revenue)::numeric, 2) "
+                    "FROM dbt_dev_dbt_gold.fct_orders_dbt"
+                )
+                gold_count, gold_rev = cur.fetchone()
+                status = "HEALTHY" if publish else "DEGRADED_LKG"
+                if publish:
+                    event_type = "DAY15_DIRTY_DATA_WAP_RECOVERED"
+                    summary = "Day 15 repair passed the same candidate checks and published Gold."
+                elif repair:
+                    event_type = "DAY15_DIRTY_DATA_WAP_RETRY_BLOCK"
+                    summary = "Day 15 repair did not pass candidate checks. Gold remains at Last-Known-Good."
+                else:
+                    event_type = "DAY15_DIRTY_DATA_WAP_BLOCK"
+                    summary = "Day 15 candidate checks failed. Gold remains at Last-Known-Good."
+                details = {
+                    "dbt_commands": commands,
+                    "injected_dirty_rows": 0 if repair else len(dirty_rows),
+                    "wap_checks": wap_checks,
+                    "failed_check_count": len(failed_checks),
+                    "failure_rows": failure_rows,
+                    "published_to_gold": publish,
+                    "lkg_preserved": not publish,
+                    "lkg_order_count": int(lkg_count),
+                    "lkg_realized_revenue": float(lkg_rev or 0.0),
+                    "gold_order_count": int(gold_count),
+                    "gold_realized_revenue": float(gold_rev or 0.0),
+                    "staleness_hours": 14,
+                    "max_staleness_hours": 120,
+                }
+                run_id = _log_state(
+                    cur,
+                    run_day=15,
+                    sim_date=sim_date,
+                    event_type=event_type,
+                    status=status,
+                    summary=summary,
+                    details=details,
+                )
+    return {"run_day": 15, "run_id": run_id, "sim_date": str(sim_date), "status": status, **details}
 
 def run_day20_semantic_drift_ci(
     db_url: str | None = None, *, restore_rule: bool = False
@@ -845,6 +907,20 @@ def fetch_demo_state(db_url: str | None = None) -> dict[str, Any]:
 
             # Real dbt --store-failures audit tables (zero hardcoded quarantine!)
             dbt_audit_failures = _fetch_dbt_audit_failures(cur)
+            cur.execute(
+                "SELECT run_id, details_json FROM governance.pipeline_runs "
+                "WHERE event_type = 'DAY15_DIRTY_DATA_WAP_BLOCK' "
+                "AND jsonb_array_length(details_json::jsonb -> 'failure_rows') > 0 "
+                "ORDER BY run_id DESC LIMIT 1"
+            )
+            last_failure = cur.fetchone()
+            day15_failure_evidence = (
+                {
+                    "run_id": last_failure["run_id"],
+                    "rows": json.loads(last_failure["details_json"])["failure_rows"],
+                }
+                if last_failure else None
+            )
 
     return {
         "initialized": True,
@@ -857,6 +933,7 @@ def fetch_demo_state(db_url: str | None = None) -> dict[str, Any]:
         "scd_comparison": scd_comparison,
         "scd_changed_rows": scd_changed_rows,
         "quarantine_rows": dbt_audit_failures,
+        "day15_failure_evidence": day15_failure_evidence,
     }
 
 
