@@ -609,9 +609,9 @@ SCENARIO_NARRATIVES: dict[int, dict[str, str]] = {
     },
     20: {
         "what": "第 20 天有工程師開了一支 PR，無意間把 `realized_revenue` 的 `WHERE status = 'Completed'` 移除，導致未付款（`Pending`）與退貨（`Returned`）訂單全被算進實收營收。",
-        "how": "在隔離的 `ci_pr` schema 跑 3 層 CI 檢查：雖然 **Schema Contract（欄位與型別）10/10 PASS**，但 **Staging vs. Prod Data Diff（+25% 飄移超過 5% 門檻）** 與 **GL 對帳測試** 直接亮紅燈 **BLOCK PR Merge**！",
-        "why": "證明「光靠 Data Contract 只鎖得住欄位型別，抓不到商業口徑被偷改（Semantic Drift）」——必須在 CI 階段加入 KPI Data Diff 與對帳測試。",
-        "stakeholder": "杜絕「程式碼沒報錯、但全公司營收憑空暴增 25%」的靜默災難；任何正式 KPI 口徑調整都必須經 Data Owner 審核並同步更新文件，守住全公司對數據的信任。",
+        "how": "在 `ci_pr` 以同一批訂單比對欄位、型別和營收。dbt 業務規則測試檢查每筆訂單的已實現營收。恢復 Completed 條件後可重跑驗證。",
+        "why": "資料型別維持一致時，KPI 差額仍能顯示影響幅度。逐筆檢查營收規則能找出總額比對可能漏掉的錯誤。",
+        "stakeholder": "用實算差額和失敗紀錄說明影響。正式 KPI 口徑變更需要經資料負責人審核。",
     },
 }
 
@@ -655,9 +655,9 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
         (
             "20",
             "🚨 Day 20 Semantic Drift CI",
-            "【CI 攔截語意飄移】在 ci_pr 模擬拿掉 Completed 過濾 → Schema Contract PASS，但 CI Data Diff（+25%）直接 BLOCK PR Merge。",
+            "【CI 攔截語意飄移】移除 Completed 條件，核對 schema、營收差額與 dbt 業務規則，然後修正重跑。",
             run_day20_semantic_drift_ci,
-            "Running 3-layer CI Semantic Drift Gate on Neon (~4s)...",
+            "Running the simulated CI checks and dbt revenue test on Neon...",
         ),
     ]
     day_spec_map = {d[0]: d for d in day_specs}
@@ -712,10 +712,20 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
                 st.rerun()
 
         latest = state.get("latest_run")
+        if (
+            is_live and current_day == "20" and latest
+            and int(latest["run_day"]) == 20 and latest["status"] == "PR_BLOCKED"
+        ):
+            if st.button("Restore Completed rule and rerun Day 20", key="repair_day20", use_container_width=True):
+                with st.spinner("Rechecking the corrected candidate on the same orders..."):
+                    st.session_state["last_timeline_result"] = run_day20_semantic_drift_ci(db_url, restore_rule=True)
+                    st.session_state["timeline_live_state"] = fetch_demo_state(db_url)
+                st.rerun()
+
         if latest:
             run_day = int(latest["run_day"])
             st_status = latest["status"]
-            if st_status == "HEALTHY":
+            if st_status in ("HEALTHY", "CI_CHECKS_PASSED"):
                 st.success(f"**Day {run_day} ({latest['sim_date']}) — {latest['event_type']}**: {latest['summary']}")
             elif st_status == "DEGRADED_LKG":
                 st.warning(f"**Day {run_day} ({latest['sim_date']}) — {latest['event_type']}**: {latest['summary']}")
@@ -726,7 +736,7 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
 
             # Business & Architecture Explanation Card
             narr = SCENARIO_NARRATIVES.get(run_day)
-            if narr:
+            if narr and latest["event_type"] != "DAY20_SEMANTIC_DRIFT_REPAIR":
                 n1, n2 = st.columns(2)
                 with n1:
                     st.info(f"**📌 發生了什麼事（What Happened）**\n\n{narr['what']}\n\n**🛠️ dbt 怎麼解決（How dbt Solved It）**\n\n{narr['how']}")
@@ -741,18 +751,22 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
                 st.dataframe(pd.DataFrame(details["wap_checks"]), use_container_width=True, hide_index=True)
 
             if "ci_gates" in details:
-                st.markdown("#### CI/CD PR Gate Results (`feat/update-revenue-filter`)")
+                st.markdown("#### Simulated PR checks (`feat/update-revenue-filter`)")
                 st.caption(f"Simulated PR change: {details.get('drifted_rule')}")
                 st.dataframe(pd.DataFrame(details["ci_gates"]), use_container_width=True, hide_index=True)
                 m1, m2, m3 = st.columns(3)
-                m1.metric("Prod Realized Revenue", f"${details['prod_revenue']:,.2f}")
+                m1.metric("Baseline Realized Revenue", f"${details['prod_revenue']:,.2f}")
+                delta_pct = details["delta_pct"]
                 m2.metric(
                     "PR Candidate Revenue",
                     f"${details['pr_revenue']:,.2f}",
-                    delta=f"+{details['delta_pct']}%",
+                    delta=f"{delta_pct:+.2f}%" if delta_pct is not None else None,
                     delta_color="inverse",
                 )
-                m3.metric("PR Merge Status", "🚫 BLOCKED")
+                m3.metric("Simulated CI", "PASS" if details.get("merge_allowed") else "BLOCKED")
+                if details.get("dbt_results"):
+                    st.markdown("#### dbt business rule results")
+                    st.dataframe(pd.DataFrame(details["dbt_results"]), use_container_width=True, hide_index=True)
 
     col_l, col_r = st.columns(2)
     with col_l:

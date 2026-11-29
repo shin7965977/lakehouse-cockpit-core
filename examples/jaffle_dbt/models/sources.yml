@@ -9,3 +9,7 @@ sources:
       - name: raw_orders
       - name: raw_order_items
       - name: raw_products
+  - name: jaffle_ci
+    schema: ci_pr
+    tables:
+      - name: fct_orders_pr

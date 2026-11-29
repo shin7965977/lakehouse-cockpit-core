@@ -12,6 +12,7 @@ Executes REAL dbt Core commands via `dbt.cli.main.dbtRunner` against live Neon P
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import date, timedelta
 import json
 import os
@@ -126,6 +127,7 @@ def _invoke_dbt(
     db_url: str | None = None,
     *,
     tests_only: bool = False,
+    collect_elementary: bool = False,
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Execute a real dbt command in-process via dbtRunner against Neon PostgreSQL (fast interactive mode)."""
     _set_dbt_env(db_url)
@@ -137,7 +139,7 @@ def _invoke_dbt(
         if not deps_res.success:
             raise RuntimeError(f"dbt deps failed: {deps_res.exception}")
 
-    extra_vars = ["--vars", _FAST_DBT_VARS] if args[0] != "deps" else []
+    extra_vars = ["--vars", _FAST_DBT_VARS] if args[0] != "deps" and not collect_elementary else []
     res = runner.invoke([*args, *common, *extra_vars])
     node_results: list[dict[str, Any]] = []
     if res.result is not None and hasattr(res.result, "results"):
@@ -625,25 +627,40 @@ def run_day15_dirty_data_wap(db_url: str | None = None) -> dict[str, Any]:
     return {"run_day": 15, "sim_date": str(sim_date), "status": "DEGRADED_LKG", **details}
 
 
-def run_day20_semantic_drift_ci(db_url: str | None = None) -> dict[str, Any]:
-    """Day 20: Simulate PR introducing semantic drift -> Schema Contract PASS, Data Diff & Reconciliation BLOCK."""
+def run_day20_semantic_drift_ci(
+    db_url: str | None = None, *, restore_rule: bool = False
+) -> dict[str, Any]:
+    """Check a drifted PR or repair its existing candidate against the same orders."""
     sim_date = date(2025, 7, 20)
+    test_name = "day20_realized_revenue_rule"
 
-    with _connect(db_url) as conn:
+    with closing(_connect(db_url)) as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                DROP TABLE IF EXISTS ci_pr.fct_orders_pr;
-                CREATE TABLE ci_pr.fct_orders_pr AS
-                SELECT
-                    order_id, customer_id, order_date, order_month, status, is_completed,
-                    order_total,
-                    order_total AS realized_revenue,  -- DRIFTED: includes Pending & Returned!
-                    cost_total,
-                    (order_total - cost_total) AS gross_profit
-                FROM dbt_dev_dbt_gold.fct_orders_dbt;
-                """
-            )
+            # dbt tests the committed candidate from a separate connection.
+            cur.execute("SELECT pg_advisory_lock(20250720)")
+            if restore_rule:
+                cur.execute(
+                    """
+                    UPDATE ci_pr.fct_orders_pr
+                    SET realized_revenue = CASE WHEN status = 'Completed' THEN order_total ELSE 0.0 END,
+                        gross_profit = CASE WHEN status = 'Completed' THEN order_total - cost_total ELSE 0.0 END
+                    """
+                )
+            else:
+                cur.execute(
+                    """
+                    DROP TABLE IF EXISTS ci_pr.fct_orders_pr;
+                    CREATE TABLE ci_pr.fct_orders_pr AS
+                    SELECT
+                        order_id, customer_id, order_date, order_month, status, is_completed,
+                        order_total,
+                        order_total AS realized_revenue,
+                        cost_total,
+                        (order_total - cost_total) AS gross_profit
+                    FROM dbt_dev_dbt_gold.fct_orders_dbt;
+                    """
+                )
+
             cur.execute(
                 "SELECT column_name, data_type FROM information_schema.columns "
                 "WHERE table_schema = 'dbt_dev_dbt_gold' AND table_name = 'fct_orders_dbt' ORDER BY ordinal_position"
@@ -655,51 +672,75 @@ def run_day20_semantic_drift_ci(db_url: str | None = None) -> dict[str, Any]:
             )
             pr_cols = cur.fetchall()
             schema_match = prod_cols == pr_cols
+            cur.execute(
+                """
+                SELECT COUNT(*),
+                       ROUND(COALESCE(SUM(order_total) FILTER (WHERE status = 'Completed'), 0)::numeric, 2),
+                       ROUND(COALESCE(SUM(order_total - cost_total)
+                           FILTER (WHERE status = 'Completed'), 0)::numeric, 2),
+                       ROUND(COALESCE(SUM(realized_revenue), 0)::numeric, 2),
+                       ROUND(COALESCE(SUM(gross_profit), 0)::numeric, 2)
+                FROM ci_pr.fct_orders_pr
+                """
+            )
+            prod_rows, prod_rev, prod_gp, pr_rev, pr_gp = cur.fetchone()
+            conn.commit()
 
-            cur.execute(
-                "SELECT COUNT(*), ROUND(SUM(realized_revenue)::numeric, 2), ROUND(SUM(gross_profit)::numeric, 2) "
-                "FROM dbt_dev_dbt_gold.fct_orders_dbt"
+            dbt_ok, dbt_results = _invoke_dbt(
+                ["test", "--select", test_name, "--store-failures", "--vars", '{"run_day20_checks": true}'],
+                db_url,
+                tests_only=True,
+                collect_elementary=True,
             )
-            prod_rows, prod_rev, prod_gp = cur.fetchone()
-            cur.execute(
-                "SELECT COUNT(*), ROUND(SUM(realized_revenue)::numeric, 2), ROUND(SUM(gross_profit)::numeric, 2) "
-                "FROM ci_pr.fct_orders_pr"
-            )
-            _pr_rows, pr_rev, pr_gp = cur.fetchone()
+            rule_result = next((result for result in dbt_results if result["test_or_model"] == test_name), None)
+            rule_passed = dbt_ok and rule_result is not None and rule_result["passed"]
 
             prod_rev_f = float(prod_rev or 0.0)
             pr_rev_f = float(pr_rev or 0.0)
             delta_rev = round(pr_rev_f - prod_rev_f, 2)
-            delta_pct = round((delta_rev / prod_rev_f * 100.0), 2) if prod_rev_f > 0 else 0.0
-            drift_blocked = abs(delta_pct) > 5.0
+            delta_pct = round(delta_rev / abs(prod_rev_f) * 100.0, 2) if prod_rev_f else None
+            drift_blocked = abs(delta_pct) > 5.0 if delta_pct is not None else delta_rev != 0
+            delta_label = f"{delta_pct:+.2f}%" if delta_pct is not None else "n/a (zero baseline)"
+            merge_allowed = schema_match and not drift_blocked and rule_passed
+            status = "CI_CHECKS_PASSED" if merge_allowed else "PR_BLOCKED"
+            rule_detail = (
+                f"dbt recorded {rule_result['violations']} violations ({rule_result['status']})."
+                if rule_result is not None
+                else "dbt did not return a result for the revenue rule."
+            )
 
             ci_gates = [
                 {
-                    "gate": "1. dbt Schema Contract (columns & data_types)",
+                    "gate": "1. Schema comparison (columns & data types)",
                     "status": "PASS" if schema_match else "FAIL",
-                    "detail": f"{len(pr_cols)}/{len(prod_cols)} columns match exact types — proves Schema Contracts alone CANNOT catch semantic drift!",
+                    "detail": f"Baseline has {len(prod_cols)} columns. Candidate has {len(pr_cols)} columns.",
                 },
                 {
-                    "gate": "2. CI Data Diff (Staging vs. Prod KPI <= 5% threshold)",
+                    "gate": "2. CI Data Diff (same order data, max 5% drift)",
                     "status": "BLOCKED" if drift_blocked else "PASS",
-                    "detail": f"realized_revenue drifted by +{delta_pct}% (+${delta_rev:,.2f}): Prod=${prod_rev_f:,.2f} vs PR=${pr_rev_f:,.2f}.",
+                    "detail": (
+                        f"Realized revenue changed by {delta_label} ({delta_rev:+,.2f}): "
+                        f"baseline {prod_rev_f:,.2f}, candidate {pr_rev_f:,.2f}."
+                    ),
                 },
                 {
-                    "gate": "3. GL Reconciliation Test (realized_revenue == Completed orders)",
-                    "status": "PASS" if abs(delta_rev) < 0.01 else "FAIL",
-                    "detail": f"Unexplained variance of ${delta_rev:,.2f} caused by including Pending/Returned orders.",
+                    "gate": "3. dbt revenue rule (only Completed orders contribute)",
+                    "status": "PASS" if rule_passed else "FAIL",
+                    "detail": rule_detail,
                 },
             ]
 
             details = {
-                "dbt_commands": [
-                    "dbt build --select state:modified+ --defer --target ci_pr",
-                    "dbt run-operation audit_helper.compare_relation_results  # BLOCKED: +25% KPI drift",
-                ],
+                "dbt_commands": [f"dbt test --select {test_name} --store-failures --vars 'run_day20_checks: true'"],
+                "dbt_results": dbt_results,
                 "pr_branch": "feat/update-revenue-filter",
-                "drifted_rule": "Removed `WHERE status = 'Completed'` guard in realized_revenue projection",
+                "drifted_rule": (
+                    "Restored the Completed-only revenue rule on the same orders."
+                    if restore_rule
+                    else "Removed the Completed-only revenue rule."
+                ),
                 "ci_gates": ci_gates,
-                "merge_allowed": False,
+                "merge_allowed": merge_allowed,
                 "prod_revenue": prod_rev_f,
                 "pr_revenue": pr_rev_f,
                 "delta_revenue": delta_rev,
@@ -712,16 +753,16 @@ def run_day20_semantic_drift_ci(db_url: str | None = None) -> dict[str, Any]:
                 cur,
                 run_day=20,
                 sim_date=sim_date,
-                event_type="DAY20_SEMANTIC_DRIFT_CI_BLOCK",
-                status="PR_BLOCKED",
+                event_type="DAY20_SEMANTIC_DRIFT_REPAIR" if restore_rule else "DAY20_SEMANTIC_DRIFT_CI",
+                status=status,
                 summary=(
-                    f"Day 20 CI BLOCKED PR merge: Schema Contract PASSED, but Data Diff caught +{delta_pct}% "
-                    f"semantic drift (+${delta_rev:,.2f}) on realized_revenue."
+                    f"Simulated CI {'passed' if merge_allowed else 'blocked the candidate'}."
+                    f" Realized revenue change: {delta_label}."
                 ),
                 details=details,
             )
         conn.commit()
-    return {"run_day": 20, "sim_date": str(sim_date), "status": "PR_BLOCKED", **details}
+    return {"run_day": 20, "sim_date": str(sim_date), "status": status, **details}
 
 
 def _fetch_dbt_audit_failures(cur) -> list[dict[str, Any]]:

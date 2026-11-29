@@ -94,6 +94,18 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
     assert r20["delta_pct"] > 5.0
     assert r20["ci_gates"][0]["status"] == "PASS"  # Schema Contract passes
     assert r20["ci_gates"][1]["status"] == "BLOCKED"  # CI Data Diff catches drift
+    assert r20["ci_gates"][2]["status"] == "FAIL"
+    assert r20["dbt_results"][0]["test_or_model"] == "day20_realized_revenue_rule"
+    assert r20["dbt_results"][0]["violations"] > 0
+
+    repaired = run_day20_semantic_drift_ci(restore_rule=True)
+    assert repaired["status"] == "CI_CHECKS_PASSED"
+    assert repaired["merge_allowed"] is True
+    assert repaired["prod_revenue"] == r20["prod_revenue"] == repaired["pr_revenue"]
+    assert repaired["row_count"] == r20["row_count"]
+    assert repaired["delta_pct"] == 0
+    assert repaired["dbt_results"][0]["passed"] is True
+    assert repaired["dbt_results"][0]["violations"] == 0
 
     df = execute_neon_readonly("SELECT COUNT(*) AS cnt FROM fct_orders")
     assert int(df.iloc[0]["cnt"]) == 560  # Production still intact at LKG
