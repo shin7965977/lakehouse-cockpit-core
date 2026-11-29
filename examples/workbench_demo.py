@@ -58,6 +58,7 @@ from services.neon_demo_engine import (
     build_jaffle_catalog,
     execute_neon_readonly,
     fetch_demo_state,
+    fetch_elementary_evidence,
     repair_day15_dirty_data_wap,
     reset_demo,
     run_day5_normal_refresh,
@@ -1856,10 +1857,68 @@ def _render_tab6_observability(db_url: str, catalog) -> None:
 
     if view_mode.startswith("📊"):
         with st.container(border=True):
+            st.markdown(
+                '<div class="erp-card-title">Live Elementary Gate Evidence (Recent Neon Executions)</div>',
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                "Observed read-only from `dbt_dev_elementary.elementary_test_results` independently of gate decisions. "
+                "Distinct from frozen historical timeline snapshots (`timeline_snapshots.json`) and pre-built static reports."
+            )
+            try:
+                evidence = fetch_elementary_evidence(db_url=db_url)
+                live_meta = evidence["live_executions"]
+                frozen_meta = evidence["frozen_snapshot"]
+                p1, p2 = st.columns(2)
+                with p1:
+                    st.info(
+                        f"**Live Executions (`{live_meta['origin']}`)** — "
+                        f"Source: `{live_meta['source_table']}` · "
+                        f"Rows observed: **{live_meta['total_rows']}** · "
+                        f"Latest detected: `{live_meta['latest_detected_at'] or 'none'}`"
+                    )
+                with p2:
+                    st.warning(
+                        f"**Frozen Historical Snapshot (`{frozen_meta['origin']}`)** — "
+                        f"Pre-built `timeline_snapshots.json` captured at "
+                        f"`{frozen_meta['generated_at_utc'] or 'not present'}` (frozen artifact, not live test runs)."
+                    )
+
+                gates = evidence["gates"]
+                g_cols = st.columns(3)
+                for col, gate_key in zip(
+                    g_cols, ("day15_quality", "day15_freshness", "day20_revenue_rule")
+                ):
+                    gate = gates[gate_key]
+                    with col:
+                        verified = gate["failure_and_recovery_verified"]
+                        badge = "FAIL → PASS VERIFIED" if verified else "INCOMPLETE HISTORY"
+                        st.markdown(f"**{gate['label']}**")
+                        if verified:
+                            st.success(f"{badge} · Latest: `{(gate['latest_status'] or 'none').upper()}`")
+                        else:
+                            st.warning(f"{badge} · Latest: `{(gate['latest_status'] or 'none').upper()}`")
+                        st.caption(
+                            f"Failures: {gate['failure_count']} | Passes: {gate['pass_count']} | "
+                            f"First fail: `{gate['first_failure_at'] or '-'}` | "
+                            f"Last pass: `{gate['last_recovery_at'] or '-'}`"
+                        )
+
+                with st.expander("🔍 Raw Live Neon Elementary Test Executions (`dbt_dev_elementary.elementary_test_results`)"):
+                    recent_rows = evidence.get("recent_rows") or []
+                    if recent_rows:
+                        st.dataframe(pd.DataFrame(recent_rows), use_container_width=True, hide_index=True)
+                    else:
+                        st.info("No Elementary test execution rows recorded yet in `dbt_dev_elementary.elementary_test_results`.")
+            except Exception as exc:
+                st.error(f"Could not query live Elementary evidence (`dbt_dev_elementary`): {exc}")
+
+        with st.container(border=True):
             hl, hr = st.columns([2.5, 1.5])
-            hl.markdown('<div class="erp-card-title">Official Elementary Data Observability Report (Generated from Neon)</div>', unsafe_allow_html=True)
+            hl.markdown('<div class="erp-card-title">Frozen Historical Artifact: Pre-Built Elementary Report UI (GitHub Pages)</div>', unsafe_allow_html=True)
             hl.caption(
-                "Hosted on GitHub Pages (`gh-pages`) so the full official Elementary React UI runs natively without `srcdoc` sandbox restrictions."
+                "Static `elementary_report.html` snapshot hosted on GitHub Pages (`gh-pages`). "
+                "This is a frozen historical report artifact — compare against the Live Elementary Gate Evidence panel above for recent runs."
             )
             hr.link_button(
                 "Open Official Elementary UI Fullscreen ↗",
@@ -1868,18 +1927,6 @@ def _render_tab6_observability(db_url: str, catalog) -> None:
                 use_container_width=True,
             )
             components.iframe(ELEMENTARY_PAGES_URL, height=860, scrolling=True)
-
-            with st.expander("🔍 Raw Neon Elementary Metadata Tables (`dbt_dev_elementary`)"):
-                try:
-                    tests_df = execute_neon_readonly(
-                        "SELECT table_name, COALESCE(column_name, '-') AS column_name, test_unique_id, status, detected_at "
-                        "FROM dbt_dev_elementary.elementary_test_results ORDER BY detected_at DESC LIMIT 30",
-                        max_rows=30,
-                        db_url=db_url,
-                    )
-                    st.dataframe(tests_df, use_container_width=True, hide_index=True)
-                except Exception as exc:
-                    st.error(f"Could not query `dbt_dev_elementary`: {exc}")
 
     elif view_mode.startswith("🗺️"):
         with st.container(border=True):

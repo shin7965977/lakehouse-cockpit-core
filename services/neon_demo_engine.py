@@ -18,6 +18,8 @@ import json
 import os
 from pathlib import Path
 import random
+import subprocess
+import sys
 from typing import Any
 from urllib.parse import urlparse
 
@@ -57,7 +59,11 @@ DEMO_BASE_DATE = date(2025, 1, 1)
 DEMO_H1_END = date(2025, 6, 30)
 DEFAULT_FRESHNESS_BUDGET_HOURS = 24
 FRESHNESS_TEST_NAME = "day15_published_orders_freshness"
+DAY20_REVENUE_TEST_NAME = "day20_realized_revenue_rule"
 PUBLISHED_ORDERS_TABLE = "fct_orders_dbt"
+ELEMENTARY_SCHEMA = "dbt_dev_elementary"
+DEFAULT_ELEMENTARY_REPORT_PATH = ROOT_DIR / "examples" / "demo_artifacts" / "elementary_report.html"
+DEFAULT_TIMELINE_SNAPSHOTS_PATH = ROOT_DIR / "examples" / "demo_artifacts" / "timeline_snapshots.json"
 
 PRODUCTS_SEED = [
     (1, "Classic Cheese Jaffle", "Jaffle", 12.00, 4.20),
@@ -765,7 +771,12 @@ def _run_day15_wap(
                 execute_values(cur, "INSERT INTO raw.raw_orders VALUES %s", dirty_rows)
 
         checks = ["build", "--select", "candidate_fct_orders", "--store-failures"]
-        all_passed, wap_checks = _invoke_dbt(checks, db_url, tests_only=True)
+        all_passed, wap_checks = _invoke_dbt(
+            checks,
+            db_url,
+            tests_only=True,
+            collect_elementary=True,
+        )
         failed_checks = [check for check in wap_checks if not check["passed"]]
         if (not all_passed and not failed_checks) or (not repair and all_passed):
             raise RuntimeError("Day 15 did not produce its expected candidate test results.")
@@ -1156,6 +1167,310 @@ def execute_neon_readonly(sql: str, *, max_rows: int = 100, db_url: str | None =
             cols = [desc[0] for desc in (cur.description or [])]
             rows = cur.fetchmany(max_rows)
             return pd.DataFrame(rows, columns=cols)
+
+
+def _normalize_elementary_timestamp(value: Any) -> tuple[datetime, str]:
+    """Return (sort_key_utc, iso_str) for an Elementary detected_at timestamp."""
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        dt_utc = dt.astimezone(timezone.utc)
+        return dt_utc, _format_utc(dt_utc)
+    if isinstance(value, str) and value.strip():
+        raw = value.strip()
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt_utc = parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+            return dt_utc, raw
+        except ValueError:
+            return datetime.min.replace(tzinfo=timezone.utc), raw
+    return datetime.min.replace(tzinfo=timezone.utc), ""
+
+
+def _summarize_gate_rows(rows: list[dict[str, Any]], *, label: str) -> dict[str, Any]:
+    pass_statuses = {"pass", "success"}
+    fail_statuses = {"fail", "error"}
+    ordered = sorted(rows, key=lambda r: r["_sort_ts"])
+    fail_rows = [r for r in ordered if r["status"] in fail_statuses]
+    pass_rows = [r for r in ordered if r["status"] in pass_statuses]
+
+    has_failure = bool(fail_rows)
+    has_pass = bool(pass_rows)
+    latest_status = ordered[-1]["status"] if ordered else None
+    first_failure_ts = fail_rows[0]["_sort_ts"] if fail_rows else None
+    last_pass_ts = pass_rows[-1]["_sort_ts"] if pass_rows else None
+    failure_and_recovery_verified = bool(
+        has_failure
+        and has_pass
+        and latest_status in pass_statuses
+        and first_failure_ts is not None
+        and last_pass_ts is not None
+        and last_pass_ts >= first_failure_ts
+    )
+
+    recent_runs = [
+        {
+            "test_unique_id": r["test_unique_id"],
+            "table_name": r["table_name"],
+            "column_name": r["column_name"],
+            "status": r["status"],
+            "detected_at": r["detected_at"],
+            "invocation_id": r["invocation_id"],
+            "failures": r["failures"],
+        }
+        for r in reversed(ordered[-10:])
+    ]
+    return {
+        "label": label,
+        "has_failure": has_failure,
+        "has_pass": has_pass,
+        "failure_and_recovery_verified": failure_and_recovery_verified,
+        "latest_status": latest_status,
+        "failure_count": len(fail_rows),
+        "pass_count": len(pass_rows),
+        "first_failure_at": fail_rows[0]["detected_at"] if fail_rows else None,
+        "last_recovery_at": pass_rows[-1]["detected_at"] if pass_rows else None,
+        "latest_detected_at": ordered[-1]["detected_at"] if ordered else None,
+        "matched_tests": sorted({r["test_unique_id"] for r in ordered if r["test_unique_id"]}),
+        "recent_runs": recent_runs,
+    }
+
+
+def summarize_elementary_gate_evidence(
+    rows: list[dict[str, Any]],
+    *,
+    snapshot_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify Day 15 quality/freshness and Day 20 revenue-rule fail -> pass transitions from Elementary history.
+
+    Observes stored Elementary test results independently of gate decisions and explicitly
+    separates recent live Elementary executions from frozen historical timeline snapshots.
+    """
+    normalized: list[dict[str, Any]] = []
+    for raw in rows:
+        sort_ts, ts_str = _normalize_elementary_timestamp(raw.get("detected_at"))
+        test_uid = str(raw.get("test_unique_id") or raw.get("test_name") or "").strip()
+        table_name = str(raw.get("table_name") or "").strip()
+        col_name = raw.get("column_name")
+        status_val = str(raw.get("status") or "").strip().lower()
+        failures_val = raw.get("failures")
+        normalized.append(
+            {
+                "test_unique_id": test_uid,
+                "table_name": table_name,
+                "column_name": str(col_name) if col_name is not None else None,
+                "status": status_val,
+                "detected_at": ts_str,
+                "invocation_id": str(raw.get("invocation_id") or ""),
+                "failures": int(failures_val) if failures_val is not None else 0,
+                "_sort_ts": sort_ts,
+            }
+        )
+
+    day15_quality_rows = [
+        r
+        for r in normalized
+        if "candidate_fct_orders" in r["test_unique_id"].lower()
+        or r["table_name"].lower() == "candidate_fct_orders"
+    ]
+    day15_freshness_rows = [
+        r for r in normalized if FRESHNESS_TEST_NAME in r["test_unique_id"].lower()
+    ]
+    day20_revenue_rows = [
+        r for r in normalized if DAY20_REVENUE_TEST_NAME in r["test_unique_id"].lower()
+    ]
+
+    gates = {
+        "day15_quality": _summarize_gate_rows(
+            day15_quality_rows,
+            label="Day 15 Candidate Quality (duplicate/null order keys)",
+        ),
+        "day15_freshness": _summarize_gate_rows(
+            day15_freshness_rows,
+            label=f"Day 15 Publication Freshness ({FRESHNESS_TEST_NAME})",
+        ),
+        "day20_revenue_rule": _summarize_gate_rows(
+            day20_revenue_rows,
+            label=f"Day 20 Realized Revenue Rule ({DAY20_REVENUE_TEST_NAME})",
+        ),
+    }
+
+    ordered_all = sorted(normalized, key=lambda r: r["_sort_ts"])
+    latest_detected_at = ordered_all[-1]["detected_at"] if ordered_all else None
+    days_meta = (snapshot_metadata or {}).get("days")
+
+    return {
+        "all_gates_verified": all(g["failure_and_recovery_verified"] for g in gates.values()),
+        "gates": gates,
+        "live_executions": {
+            "origin": "LIVE_ELEMENTARY_EXECUTIONS",
+            "is_frozen": False,
+            "source_table": f"{ELEMENTARY_SCHEMA}.elementary_test_results",
+            "total_rows": len(normalized),
+            "latest_detected_at": latest_detected_at,
+        },
+        "frozen_snapshot": {
+            "origin": "FROZEN_TIMELINE_SNAPSHOT",
+            "is_frozen": True,
+            "available": bool(snapshot_metadata),
+            "generated_at_utc": (snapshot_metadata or {}).get("generated_at_utc"),
+            "source": (snapshot_metadata or {}).get("source"),
+            "days": sorted(days_meta.keys()) if isinstance(days_meta, dict) else [],
+        },
+    }
+
+
+def _load_frozen_snapshot_metadata(snapshot_path: Path | None = None) -> dict[str, Any] | None:
+    path = snapshot_path or DEFAULT_TIMELINE_SNAPSHOTS_PATH
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def fetch_elementary_evidence(
+    db_url: str | None = None,
+    *,
+    limit: int = 200,
+    snapshot_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read stored Elementary test execution history read-only and summarize gate evidence."""
+    with _connect(db_url) as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SET LOCAL statement_timeout = '8000'")
+            cur.execute(
+                f"""
+                SELECT
+                    test_unique_id,
+                    table_name,
+                    column_name,
+                    status,
+                    detected_at,
+                    invocation_id,
+                    COALESCE(failures, 0) AS failures
+                FROM {ELEMENTARY_SCHEMA}.elementary_test_results
+                ORDER BY detected_at DESC
+                LIMIT %s
+                """,
+                (int(limit),),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+
+    snap_meta = _load_frozen_snapshot_metadata(snapshot_path)
+    summary = summarize_elementary_gate_evidence(rows, snapshot_metadata=snap_meta)
+    summary["recent_rows"] = [
+        {
+            "table_name": str(r.get("table_name") or ""),
+            "column_name": str(r.get("column_name") or "-"),
+            "test_unique_id": str(r.get("test_unique_id") or ""),
+            "status": str(r.get("status") or ""),
+            "failures": int(r.get("failures") or 0),
+            "detected_at": _normalize_elementary_timestamp(r.get("detected_at"))[1],
+        }
+        for r in rows[:30]
+    ]
+    return summary
+
+
+def _build_dbt_subprocess_env(db_url: str | None = None) -> dict[str, str]:
+    parsed = urlparse(get_database_url(db_url))
+    env = os.environ.copy()
+    env["NEON_HOST"] = parsed.hostname or ""
+    env["NEON_USER"] = parsed.username or ""
+    env["NEON_PASSWORD"] = parsed.password or ""
+    env["NEON_DB"] = (parsed.path or "/neondb").lstrip("/")
+    env["DBT_PROFILES_DIR"] = str(DBT_PROJECT_DIR)
+    return env
+
+
+def generate_elementary_report(
+    db_url: str | None = None,
+    *,
+    output_path: Path | None = None,
+    dbt_args: list[str] | None = None,
+    allow_dbt_test_failure: bool = True,
+    days_back: int = 14,
+) -> dict[str, Any]:
+    """Generate an Elementary HTML report observing stored run history independently of gate decisions.
+
+    By default (`dbt_args=None`), preserves all already-recorded Elementary runs without
+    running `dbt build` (which would overwrite or mask earlier failing test runs).
+    When `dbt_args` is provided with `allow_dbt_test_failure=True`, an intentionally failing
+    dbt run (non-zero exit code) is preserved as evidence and `edr report` still executes.
+    """
+    env = _build_dbt_subprocess_env(db_url)
+    out_html = Path(output_path) if output_path is not None else DEFAULT_ELEMENTARY_REPORT_PATH
+    out_html.parent.mkdir(parents=True, exist_ok=True)
+
+    dbt_exit_code: int | None = None
+    preserved_failing_run = False
+
+    if dbt_args:
+        dbt_cmd = [
+            sys.executable,
+            "-m",
+            "dbt.cli.main",
+            *dbt_args,
+            "--project-dir",
+            str(DBT_PROJECT_DIR),
+            "--profiles-dir",
+            str(DBT_PROJECT_DIR),
+        ]
+        dbt_res = subprocess.run(
+            dbt_cmd,
+            cwd=str(DBT_PROJECT_DIR),
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        dbt_exit_code = int(dbt_res.returncode)
+        if dbt_exit_code != 0:
+            if not allow_dbt_test_failure:
+                raise RuntimeError(
+                    f"dbt command failed (exit={dbt_exit_code}): {' '.join(dbt_cmd)}\n{dbt_res.stderr or dbt_res.stdout}"
+                )
+            preserved_failing_run = True
+
+    edr_cmd = [
+        "edr",
+        "report",
+        "--profiles-dir",
+        str(DBT_PROJECT_DIR),
+        "--project-dir",
+        str(DBT_PROJECT_DIR),
+        "--file-path",
+        str(out_html),
+        "--days-back",
+        str(int(days_back)),
+        "--open-browser",
+        "false",
+    ]
+    edr_res = subprocess.run(
+        edr_cmd,
+        cwd=str(DBT_PROJECT_DIR),
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if edr_res.returncode != 0:
+        raise RuntimeError(
+            f"edr report failed (exit={edr_res.returncode}): {edr_res.stderr or edr_res.stdout}"
+        )
+
+    return {
+        "report_path": str(out_html),
+        "generated_at_utc": _format_utc(datetime.now(timezone.utc)),
+        "evidence_origin": "LIVE_ELEMENTARY_REPORT",
+        "preserved_existing_runs": dbt_args is None,
+        "preserved_failing_run": preserved_failing_run,
+        "dbt_exit_code": dbt_exit_code,
+        "edr_exit_code": int(edr_res.returncode),
+    }
 
 
 def build_jaffle_catalog() -> DbtMetadataCatalog:
