@@ -204,6 +204,22 @@ SCD2, quarantine, and data diffs are **reference patterns and validation evidenc
 
 > Live service availability and credential-dependent features can change. The linked reports may represent published demonstration artifacts rather than live, continuously refreshed production telemetry.
 
+### Quick-Start Walkthrough for Visitors & Interviewers (2 Guided Tracks)
+
+Open the [Streamlit Workbench](https://hsedemo.streamlit.app/) and follow either 3-minute track:
+
+#### Track 1 · From AI Exploration to Governed dbt & BI Asset (`Tab 2 → Tab 5`)
+1. **Step 1 (`Tab 2 - Explore & Security Gate`)**: Click the 1-click preset business question (*"Across our customer tiers, which segment drives the most revenue..."*) to inspect the AI consultant's initial hypothesis and read-only **Query Evidence** executed against Neon.
+2. **Step 2 (`Tab 2 - Intent Confirmation & Security Gate`)**: Review the **Candidate Governed Query** (`QuerySpec` grain, metric definition, and `spec_hash`), click **Approve & Send to Security Gate**, then run **Validate, Confirm & Execute (Read-Only)** to pass the SQLGlot AST gate and see live rows, followed by **Promote to Build**.
+3. **Step 3 (`Tab 3 - Build`)**: Inspect the auto-generated **dbt Gold Model (`.sql`)** (with `{{ ref(...) }}` lineage and stripped `ORDER BY`/`LIMIT`) and **Enforced Data Contract (`schema.yml`)**, then run isolated contract validation.
+4. **Step 4 (`Tab 4 - BI Semantic Layer`)**: Inspect the decoupled **Lightdash Semantic YAML** generated from the validated Gold model (BI-agnostic architecture).
+5. **Step 5 (`Tab 5 - Review & Release`)**: Inspect the **Auditable Draft PR Bundle** (changed files, validation evidence, and rollback notes) for Analytics Engineer sign-off.
+
+#### Track 2 · Data Quality & CI Governance Gates (`Tab 1: Day 15 & Day 20 → Tab 6`)
+1. **Day 15 (Runtime Dirty-Batch Gate & Freshness)**: Click **🛡️ Day 15 Dirty Data WAP** (or **▶ Live Re-run Day 15 on Neon**) to see duplicate/null `order_id`s fail `dbt test --store-failures`, quarantine offending rows in `dbt_dev_dbt_test__audit`, preserve production Gold at **Last-Known-Good (LKG)**, and flag `STALE` (>24h budget). In Live mode, click **Repair Day 15 and rerun checks** to verify publication and restored `FRESH` status.
+2. **Day 20 (CI Semantic Drift Gate)**: Click **🚨 Day 20 Semantic Drift CI** (or **▶ Live Re-run Day 20 on Neon**) to see a PR that removes `WHERE status = 'Completed'` pass Schema Contract checks while failing `day20_realized_revenue_rule` (+25% revenue drift → **BLOCKED**). Click **Restore Completed rule and rerun Day 20** to verify return to baseline.
+3. **Visual Flow & Audit History**: Scroll to the bottom of **Tab 1** for the plain-language **Before → During → After** table and interactive two-lane workflow diagram, then open **Tab 6 (Observability)** to inspect the live Elementary OSS `fail → pass` execution history separately from frozen snapshots.
+
 ### Six-tab reference walkthrough
 
 | Tab | Demonstrates | Evidence / caveat |
