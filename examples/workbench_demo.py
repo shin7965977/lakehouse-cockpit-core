@@ -854,11 +854,44 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
 
     with st.container(border=True):
         dl_l, dl_r = st.columns([3.0, 1.0])
-        dl_l.markdown("#### 🗺️ Interactive Two-Lane Governance Architecture (Day 15 WAP + Day 20 CI)")
+        dl_l.markdown("#### 🗺️ How Data Quality Gates Protect Business Revenue (Before → During → After)")
         dl_l.caption(
-            "Self-contained two-lane architecture workflow covering **Lane 1: Day 20 CI Semantic Drift Gate** "
-            "and **Lane 2: Day 15 Runtime WAP & Publication Freshness**, observed independently by Elementary OSS."
+            "Plain-language walkthrough of **Before (Prevent)**, **During (Detect & Protect)**, and **After (Investigate & Recover)** "
+            "across daily batch loads (Day 15) and formula changes (Day 20), observed by Elementary OSS."
         )
+        playbook_rows = [
+            {
+                "Stage": "1. Before · Define Rules",
+                "What Happens": "Turn business agreements ('1 unique key per order', 'only Completed orders count toward revenue') into automated checks.",
+                "Tool Called": "dbt (Data Contracts + Business-Rule Tests)",
+                "Plain-English Analogy": "Writing accounting rules directly into an automated ledger verifier.",
+            },
+            {
+                "Stage": "2. During · Guard Formula Edits",
+                "What Happens": "When engineers modify SQL, test the old vs. new formula on the exact same orders before merging.",
+                "Tool Called": "GitHub CI + dbt Regression Tests",
+                "Plain-English Analogy": "A dress rehearsal before launch—if revenue numbers drift, the change is blocked.",
+            },
+            {
+                "Stage": "3. During · Guard Daily Batches",
+                "What Happens": "Stage new batches first. If checks fail, pause publishing, keep the last trusted dashboard, and track staleness (>24h).",
+                "Tool Called": "dbt Write-Audit-Publish (Staging Isolation)",
+                "Plain-English Analogy": "Hold defective stock in QA; keep yesterday's verified goods on the shelf and flag the restock delay.",
+            },
+            {
+                "Stage": "4. After · Retain Evidence",
+                "What Happens": "Save the exact offending records and review test pass/fail history to pinpoint when and where things broke.",
+                "Tool Called": "dbt Failure Quarantine + Elementary OSS",
+                "Plain-English Analogy": "Printing the defective-item manifest alongside the full inspection logbook.",
+            },
+            {
+                "Stage": "5. After · Align & Recover",
+                "What Happens": "Show the real failed rows to the Data Owner ('dirty data or grain rule change?'), fix, and rerun the same tests.",
+                "Tool Called": "Data Owner Sign-Off + dbt Rerun",
+                "Plain-English Analogy": "Business owner confirms the root cause, then all checks re-verify green before restocking the shelf.",
+            },
+        ]
+        st.dataframe(pd.DataFrame(playbook_rows), use_container_width=True, hide_index=True)
         if QUALITY_GATES_DIAGRAM_PATH.exists():
             diagram_html = QUALITY_GATES_DIAGRAM_PATH.read_text(encoding="utf-8")
             dl_r.download_button(
