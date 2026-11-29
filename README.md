@@ -225,6 +225,17 @@ The Jaffle/Neon example illustrates why an AI analytics answer needs a sound dat
 
 These are demonstration scenarios. Inspect the underlying dbt models, test fixtures, and execution evidence before treating a numeric result as independently verified.
 
+### Rehearse the two quality gates
+
+Use the Governance Timeline snapshots for a read-only walkthrough. Use a disposable demo database when running the interactive scenarios because reset and live replay rebuild its demo tables. Initialize the Elementary dbt models on that database before rehearsal.
+
+1. Live replay Day 0, Day 5, and Day 10 to establish the demo baseline.
+2. Run Day 15. Compare the failed candidate, the retained Gold version, and its publication age. Open the failed rows, then choose **Repair Day 15 and rerun checks** to verify publication and restored freshness.
+3. Run Day 20. Compare the schema result, failed dbt revenue rule, and measured KPI difference. Choose **Restore Completed rule and rerun Day 20** and verify that candidate revenue returns to baseline.
+4. Open **Observability** to see the live Elementary test history. Run the Elementary report script after the rehearsal to export the collected history without rebuilding the demo.
+
+Day 20 models a required CI check. Its Workbench result describes the validation decision for the demo.
+
 ### Code tour
 
 | Area | Code |

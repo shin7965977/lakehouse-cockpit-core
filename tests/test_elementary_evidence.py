@@ -542,6 +542,3 @@ def test_live_disposable_db_elementary_fail_and_recovery_evidence(tmp_path) -> N
         "day20_realized_revenue_rule",
     ):
         assert test_name in report_results
-
-
-
