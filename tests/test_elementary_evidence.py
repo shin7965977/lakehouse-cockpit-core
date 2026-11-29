@@ -542,3 +542,73 @@ def test_live_disposable_db_elementary_fail_and_recovery_evidence(tmp_path) -> N
         "day20_realized_revenue_rule",
     ):
         assert test_name in report_results
+
+
+def test_summarize_elementary_gate_evidence_rejects_single_failing_invocation_mixed_results() -> None:
+    """A single failing Day 15 invocation with mixed fail (unique) + pass (not_null) must NOT false-positive."""
+    failing_invocation = [
+        {
+            "test_unique_id": "test.jaffle_governance_demo.unique_candidate_fct_orders_order_id.111",
+            "table_name": "candidate_fct_orders",
+            "column_name": "order_id",
+            "status": "fail",
+            "detected_at": "2025-07-15T09:00:00Z",
+            "invocation_id": "inv-fail",
+            "failures": 3,
+        },
+        {
+            "test_unique_id": "test.jaffle_governance_demo.not_null_candidate_fct_orders_order_id.222",
+            "table_name": "candidate_fct_orders",
+            "column_name": "order_id",
+            "status": "pass",
+            "detected_at": "2025-07-15T09:00:02Z",
+            "invocation_id": "inv-fail",
+            "failures": 0,
+        },
+    ]
+
+    summary_fail_only = neon_demo_engine.summarize_elementary_gate_evidence(failing_invocation)
+    q_gate = summary_fail_only["gates"]["day15_quality"]
+    assert q_gate["failure_and_recovery_verified"] is False
+    assert q_gate["latest_status"] == "fail"
+
+    recovery_invocation = [
+        {
+            "test_unique_id": "test.jaffle_governance_demo.unique_candidate_fct_orders_order_id.111",
+            "table_name": "candidate_fct_orders",
+            "column_name": "order_id",
+            "status": "pass",
+            "detected_at": "2025-07-15T09:05:00Z",
+            "invocation_id": "inv-recover",
+            "failures": 0,
+        },
+        {
+            "test_unique_id": "test.jaffle_governance_demo.not_null_candidate_fct_orders_order_id.222",
+            "table_name": "candidate_fct_orders",
+            "column_name": "order_id",
+            "status": "pass",
+            "detected_at": "2025-07-15T09:05:01Z",
+            "invocation_id": "inv-recover",
+            "failures": 0,
+        },
+    ]
+    summary_recovered = neon_demo_engine.summarize_elementary_gate_evidence(
+        failing_invocation + recovery_invocation
+    )
+    assert summary_recovered["gates"]["day15_quality"]["failure_and_recovery_verified"] is True
+    assert summary_recovered["gates"]["day15_quality"]["latest_status"] == "pass"
+
+
+def test_load_frozen_snapshot_metadata_fails_loud_on_malformed_json(tmp_path) -> None:
+    """Malformed timeline_snapshots.json must raise ValueError instead of returning None silently."""
+    bad_file = tmp_path / "timeline_snapshots.json"
+    bad_file.write_text("{not valid json", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Failed to parse frozen snapshot metadata"):
+        neon_demo_engine._load_frozen_snapshot_metadata(bad_file)
+
+
+def test_normalize_elementary_timestamp_fails_loud_on_unparseable_string() -> None:
+    """Unparseable Elementary detected_at strings must raise ValueError instead of coercing to datetime.min."""
+    with pytest.raises(ValueError, match="Unparseable Elementary detected_at timestamp"):
+        neon_demo_engine._normalize_elementary_timestamp("not-a-timestamp")

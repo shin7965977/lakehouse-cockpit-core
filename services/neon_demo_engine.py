@@ -65,6 +65,7 @@ PUBLISHED_ORDERS_TABLE = "fct_orders_dbt"
 ELEMENTARY_SCHEMA = "dbt_dev_elementary"
 DEFAULT_ELEMENTARY_REPORT_PATH = ROOT_DIR / "examples" / "demo_artifacts" / "elementary_report.html"
 DEFAULT_TIMELINE_SNAPSHOTS_PATH = ROOT_DIR / "examples" / "demo_artifacts" / "timeline_snapshots.json"
+DEMO_WRITE_ADVISORY_LOCK_ID = 91015
 
 PRODUCTS_SEED = [
     (1, "Classic Cheese Jaffle", "Jaffle", 12.00, 4.20),
@@ -119,18 +120,24 @@ def _serialize_demo_writes(run):
         # Session lock spans the separate dbt connections and their commits.
         with closing(_connect(db_url)) as conn:
             with conn, conn.cursor() as cur:
-                cur.execute("SELECT pg_advisory_lock(91015)")
+                cur.execute(f"SELECT pg_advisory_lock({DEMO_WRITE_ADVISORY_LOCK_ID})")
             return run(db_url, **kwargs)
 
     return serialized
 
 
-def _set_dbt_env(db_url: str | None = None) -> None:
+def _neon_env_vars(db_url: str | None = None) -> dict[str, str]:
     parsed = urlparse(get_database_url(db_url))
-    os.environ["NEON_HOST"] = parsed.hostname or ""
-    os.environ["NEON_USER"] = parsed.username or ""
-    os.environ["NEON_PASSWORD"] = parsed.password or ""
-    os.environ["NEON_DB"] = (parsed.path or "/neondb").lstrip("/")
+    return {
+        "NEON_HOST": parsed.hostname or "",
+        "NEON_USER": parsed.username or "",
+        "NEON_PASSWORD": parsed.password or "",
+        "NEON_DB": (parsed.path or "/neondb").lstrip("/"),
+    }
+
+
+def _set_dbt_env(db_url: str | None = None) -> None:
+    os.environ.update(_neon_env_vars(db_url))
 
 
 _FAST_DBT_VARS = json.dumps(
@@ -936,7 +943,7 @@ def run_day20_semantic_drift_ci(
 ) -> dict[str, Any]:
     """Check a drifted PR or repair its existing candidate against the same orders."""
     sim_date = date(2025, 7, 20)
-    test_name = "day20_realized_revenue_rule"
+    test_name = DAY20_REVENUE_TEST_NAME
 
     with closing(_connect(db_url)) as conn:
         with conn.cursor() as cur:
@@ -1200,11 +1207,11 @@ def _normalize_elementary_timestamp(value: Any) -> tuple[datetime, str]:
         raw = value.strip()
         try:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            dt_utc = parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-            return dt_utc, raw
-        except ValueError:
-            return datetime.min.replace(tzinfo=timezone.utc), raw
-    return datetime.min.replace(tzinfo=timezone.utc), ""
+        except ValueError as exc:
+            raise ValueError(f"Unparseable Elementary detected_at timestamp: {raw!r}") from exc
+        dt_utc = parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        return dt_utc, raw
+    raise ValueError(f"Missing or empty Elementary detected_at timestamp: {value!r}")
 
 
 def _summarize_gate_rows(rows: list[dict[str, Any]], *, label: str) -> dict[str, Any]:
@@ -1216,16 +1223,58 @@ def _summarize_gate_rows(rows: list[dict[str, Any]], *, label: str) -> dict[str,
 
     has_failure = bool(fail_rows)
     has_pass = bool(pass_rows)
-    latest_status = ordered[-1]["status"] if ordered else None
-    first_failure_ts = fail_rows[0]["_sort_ts"] if fail_rows else None
-    last_pass_ts = pass_rows[-1]["_sort_ts"] if pass_rows else None
+
+    # Group by invocation_id (when present) so a single failing invocation with mixed
+    # passing + failing tests cannot false-positive as a recovery.
+    invocations: list[tuple[datetime, list[dict[str, Any]]]] = []
+    inv_map: dict[str, list[dict[str, Any]]] = {}
+    for idx, r in enumerate(ordered):
+        inv_key = r["invocation_id"] or f"__anon_{idx}"
+        inv_map.setdefault(inv_key, []).append(r)
+    for inv_rows in inv_map.values():
+        invocations.append((max(item["_sort_ts"] for item in inv_rows), inv_rows))
+    invocations.sort(key=lambda pair: pair[0])
+
+    if invocations:
+        last_inv_rows = invocations[-1][1]
+        if any(item["status"] in fail_statuses for item in last_inv_rows):
+            latest_status = next(item["status"] for item in last_inv_rows if item["status"] in fail_statuses)
+        else:
+            latest_status = last_inv_rows[-1]["status"]
+    else:
+        latest_status = None
+
+    # Every test_unique_id that failed must also have a strictly later passing run.
+    per_test: dict[str, list[dict[str, Any]]] = {}
+    for r in ordered:
+        per_test.setdefault(r["test_unique_id"] or "__unnamed__", []).append(r)
+    all_failed_tests_recovered = bool(fail_rows) and all(
+        any(
+            r["status"] in pass_statuses
+            and r["_sort_ts"] > max(f["_sort_ts"] for f in t_rows if f["status"] in fail_statuses)
+            for r in t_rows
+        )
+        and t_rows[-1]["status"] in pass_statuses
+        for t_rows in per_test.values()
+        if any(r["status"] in fail_statuses for r in t_rows)
+    )
+
+    first_fail_inv_idx = next(
+        (i for i, (_, inv_rows) in enumerate(invocations) if any(r["status"] in fail_statuses for r in inv_rows)),
+        None,
+    )
+    last_inv_clean_pass = bool(
+        invocations
+        and invocations[-1][1]
+        and all(r["status"] in pass_statuses for r in invocations[-1][1])
+    )
     failure_and_recovery_verified = bool(
         has_failure
         and has_pass
-        and latest_status in pass_statuses
-        and first_failure_ts is not None
-        and last_pass_ts is not None
-        and last_pass_ts >= first_failure_ts
+        and first_fail_inv_idx is not None
+        and len(invocations) - 1 > first_fail_inv_idx
+        and last_inv_clean_pass
+        and all_failed_tests_recovered
     )
 
     recent_runs = [
@@ -1346,9 +1395,13 @@ def _load_frozen_snapshot_metadata(snapshot_path: Path | None = None) -> dict[st
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Failed to parse frozen snapshot metadata at {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Frozen snapshot metadata at {path} must be a JSON object, got {type(data).__name__}."
+        )
+    return data
 
 
 def fetch_elementary_evidence(
@@ -1397,12 +1450,8 @@ def fetch_elementary_evidence(
 
 
 def _build_dbt_subprocess_env(db_url: str | None = None) -> dict[str, str]:
-    parsed = urlparse(get_database_url(db_url))
     env = os.environ.copy()
-    env["NEON_HOST"] = parsed.hostname or ""
-    env["NEON_USER"] = parsed.username or ""
-    env["NEON_PASSWORD"] = parsed.password or ""
-    env["NEON_DB"] = (parsed.path or "/neondb").lstrip("/")
+    env.update(_neon_env_vars(db_url))
     env["DBT_PROFILES_DIR"] = str(DBT_PROJECT_DIR)
     return env
 
