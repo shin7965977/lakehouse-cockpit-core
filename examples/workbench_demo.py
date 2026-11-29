@@ -763,6 +763,31 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
             if details.get("dbt_commands"):
                 st.code("\n".join(details["dbt_commands"]), language="bash")
 
+            if "publication_freshness" in details:
+                freshness = details["publication_freshness"]
+                q1, q2, q3 = st.columns(3)
+                q1.metric(
+                    "Candidate Quality",
+                    details.get("candidate_quality", "UNKNOWN"),
+                )
+                q2.metric(
+                    "Published Order-Key Quality",
+                    details.get("published_order_key_quality", "UNKNOWN"),
+                )
+                q3.metric(
+                    "Publication Freshness",
+                    freshness.get("status", "UNKNOWN"),
+                    delta=f"{freshness.get('age_hours', 0)}h / {freshness.get('budget_hours', 24)}h budget",
+                    delta_color="normal" if freshness.get("status") == "FRESH" else "inverse",
+                )
+                st.caption(
+                    f"Last successful publication: `{freshness.get('last_published_at')}` · "
+                    f"Checked at (deterministic demo clock): `{freshness.get('checked_at')}`"
+                )
+                if freshness.get("dbt_results"):
+                    st.markdown("#### dbt Publication Freshness Result (`day15_published_orders_freshness`)")
+                    st.dataframe(pd.DataFrame(freshness["dbt_results"]), use_container_width=True, hide_index=True)
+
             if "wap_checks" in details:
                 st.markdown("#### Real dbt Test Results (`dbt test --select candidate_fct_orders --store-failures`)")
                 st.dataframe(pd.DataFrame(details["wap_checks"]), use_container_width=True, hide_index=True)

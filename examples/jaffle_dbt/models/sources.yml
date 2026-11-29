@@ -13,3 +13,7 @@ sources:
     schema: ci_pr
     tables:
       - name: fct_orders_pr
+  - name: jaffle_governance
+    schema: governance
+    tables:
+      - name: publication_status

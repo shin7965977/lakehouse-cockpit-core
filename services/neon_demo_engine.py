@@ -13,7 +13,7 @@ Executes REAL dbt Core commands via `dbt.cli.main.dbtRunner` against live Neon P
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -55,6 +55,9 @@ DBT_PROJECT_DIR = ROOT_DIR / "examples" / "jaffle_dbt"
 
 DEMO_BASE_DATE = date(2025, 1, 1)
 DEMO_H1_END = date(2025, 6, 30)
+DEFAULT_FRESHNESS_BUDGET_HOURS = 24
+FRESHNESS_TEST_NAME = "day15_published_orders_freshness"
+PUBLISHED_ORDERS_TABLE = "fct_orders_dbt"
 
 PRODUCTS_SEED = [
     (1, "Classic Cheese Jaffle", "Jaffle", 12.00, 4.20),
@@ -309,9 +312,102 @@ def _log_state(
     return int(cur.fetchone()[0])
 
 
-def reset_demo(db_url: str | None = None) -> dict[str, Any]:
+def _normalize_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _demo_timestamp(sim_date: date, now: datetime | None = None) -> datetime:
+    """Return a deterministic UTC timestamp for a demo scenario day."""
+    if now is not None:
+        return _normalize_utc(now)
+    return datetime(sim_date.year, sim_date.month, sim_date.day, 9, 0, 0, tzinfo=timezone.utc)
+
+
+def _format_utc(ts: datetime) -> str:
+    return _normalize_utc(ts).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ensure_publication_status_table(cur) -> None:
+    cur.execute(
+        """
+        CREATE SCHEMA IF NOT EXISTS governance;
+        CREATE TABLE IF NOT EXISTS governance.publication_status (
+            table_name VARCHAR(120) PRIMARY KEY,
+            last_published_at TIMESTAMPTZ NOT NULL,
+            checked_at TIMESTAMPTZ NOT NULL,
+            budget_hours INTEGER NOT NULL DEFAULT 24
+        );
+        """
+    )
+
+
+def _record_publication_status(
+    cur,
+    *,
+    last_published_at: datetime,
+    checked_at: datetime,
+    budget_hours: int = DEFAULT_FRESHNESS_BUDGET_HOURS,
+) -> None:
+    _ensure_publication_status_table(cur)
+    cur.execute(
+        """
+        INSERT INTO governance.publication_status (
+            table_name, last_published_at, checked_at, budget_hours
+        )
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (table_name) DO UPDATE SET
+            last_published_at = EXCLUDED.last_published_at,
+            checked_at = EXCLUDED.checked_at,
+            budget_hours = EXCLUDED.budget_hours
+        """,
+        (
+            PUBLISHED_ORDERS_TABLE,
+            _normalize_utc(last_published_at),
+            _normalize_utc(checked_at),
+            int(budget_hours),
+        ),
+    )
+
+
+def _read_last_published_at(cur, fallback_date: date) -> datetime:
+    _ensure_publication_status_table(cur)
+    cur.execute(
+        "SELECT last_published_at FROM governance.publication_status WHERE table_name = %s",
+        (PUBLISHED_ORDERS_TABLE,),
+    )
+    row = cur.fetchone()
+    if row and row[0] is not None:
+        val = row[0]
+        if isinstance(val, str):
+            val = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        return _normalize_utc(val)
+    cur.execute(
+        """
+        SELECT sim_date
+        FROM governance.pipeline_runs
+        WHERE status = 'HEALTHY'
+          AND event_type IN (
+              'RESET_BASELINE',
+              'DAY5_NORMAL_REFRESH',
+              'DAY10_SCD_TYPE2_SNAPSHOT',
+              'DAY15_DIRTY_DATA_WAP_RECOVERED'
+          )
+        ORDER BY run_id DESC
+        LIMIT 1
+        """
+    )
+    run_row = cur.fetchone()
+    if run_row and run_row[0] is not None:
+        return _demo_timestamp(run_row[0])
+    return _demo_timestamp(fallback_date)
+
+
+def reset_demo(db_url: str | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     """Day 0: Reset raw tables & dbt schemas in Neon, then run real dbt snapshot + run + test."""
     seed = _generate_baseline_data()
+    published_at = _demo_timestamp(DEMO_H1_END, now)
     with _connect(db_url) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -326,6 +422,7 @@ def reset_demo(db_url: str | None = None) -> dict[str, Any]:
                 DROP SCHEMA IF EXISTS dbt_dev_dbt_gold CASCADE;
                 DROP TABLE IF EXISTS ci_pr.fct_orders_pr CASCADE;
                 DROP TABLE IF EXISTS governance.pipeline_runs CASCADE;
+                DROP TABLE IF EXISTS governance.publication_status CASCADE;
 
                 DROP TABLE IF EXISTS raw.raw_order_items CASCADE;
                 DROP TABLE IF EXISTS raw.raw_orders CASCADE;
@@ -392,6 +489,11 @@ def reset_demo(db_url: str | None = None) -> dict[str, Any]:
     with _connect(db_url) as conn:
         with conn.cursor() as cur:
             _sync_gold_explore_views(cur)
+            _record_publication_status(
+                cur,
+                last_published_at=published_at,
+                checked_at=published_at,
+            )
             cur.execute("SELECT COUNT(*), ROUND(SUM(realized_revenue)::numeric, 2) FROM dbt_dev_dbt_gold.fct_orders_dbt")
             order_cnt, total_rev = cur.fetchone()
             cur.execute("SELECT COUNT(*) FROM dbt_snapshots.snap_customers_dbt")
@@ -405,6 +507,7 @@ def reset_demo(db_url: str | None = None) -> dict[str, Any]:
                 "order_items": len(seed["order_items"]),
                 "realized_revenue": float(total_rev or 0.0),
                 "snapshot_versions": snap_cnt,
+                "published_demo_at": _format_utc(published_at),
             }
             _log_state(
                 cur,
@@ -419,9 +522,10 @@ def reset_demo(db_url: str | None = None) -> dict[str, Any]:
     return {"run_day": 0, "status": "HEALTHY", **details}
 
 
-def run_day5_normal_refresh(db_url: str | None = None) -> dict[str, Any]:
+def run_day5_normal_refresh(db_url: str | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     """Day 5: Insert 25 clean orders -> real dbt run candidate -> real dbt test --store-failures -> publish Gold."""
     sim_date = date(2025, 7, 5)
+    checked_at = _demo_timestamp(sim_date, now)
     rng = random.Random(505)
 
     with _connect(db_url) as conn:
@@ -459,6 +563,14 @@ def run_day5_normal_refresh(db_url: str | None = None) -> dict[str, Any]:
         with conn.cursor() as cur:
             if all_passed:
                 _sync_gold_explore_views(cur)
+                effective_published_at = checked_at
+            else:
+                effective_published_at = _read_last_published_at(cur, DEMO_H1_END)
+            _record_publication_status(
+                cur,
+                last_published_at=effective_published_at,
+                checked_at=checked_at,
+            )
             cur.execute("SELECT COUNT(*), ROUND(SUM(realized_revenue)::numeric, 2) FROM dbt_dev_dbt_gold.fct_orders_dbt")
             total_orders, total_rev = cur.fetchone()
             details = {
@@ -472,6 +584,7 @@ def run_day5_normal_refresh(db_url: str | None = None) -> dict[str, Any]:
                 "published_to_gold": all_passed,
                 "gold_order_count": int(total_orders),
                 "gold_realized_revenue": float(total_rev or 0.0),
+                "published_demo_at": _format_utc(effective_published_at),
             }
             _log_state(
                 cur,
@@ -490,9 +603,10 @@ def run_day5_normal_refresh(db_url: str | None = None) -> dict[str, Any]:
     return {"run_day": 5, "sim_date": str(sim_date), "status": "HEALTHY" if all_passed else "DEGRADED_LKG", **details}
 
 
-def run_day10_scd_type2(db_url: str | None = None) -> dict[str, Any]:
+def run_day10_scd_type2(db_url: str | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     """Day 10: Update 15 customers in raw -> real `dbt snapshot` (SCD Type 2) -> rebuild mart_scd_comparison."""
     sim_date = date(2025, 7, 10)
+    checked_at = _demo_timestamp(sim_date, now)
     upgrade_ids = list(range(41, 56))
 
     with _connect(db_url) as conn:
@@ -539,6 +653,15 @@ def run_day10_scd_type2(db_url: str | None = None) -> dict[str, Any]:
     with _connect(db_url) as conn:
         with conn.cursor() as cur:
             _sync_gold_explore_views(cur)
+            if all_passed:
+                effective_published_at = checked_at
+            else:
+                effective_published_at = _read_last_published_at(cur, DEMO_H1_END)
+            _record_publication_status(
+                cur,
+                last_published_at=effective_published_at,
+                checked_at=checked_at,
+            )
             cur.execute("SELECT COUNT(*) FROM dbt_snapshots.snap_customers_dbt")
             total_snap_rows = int(cur.fetchone()[0])
             details = {
@@ -551,6 +674,7 @@ def run_day10_scd_type2(db_url: str | None = None) -> dict[str, Any]:
                 "upgraded_customers": len(upgrade_ids),
                 "total_snapshot_rows": total_snap_rows,
                 "post_upgrade_orders_added": len(post_orders),
+                "published_demo_at": _format_utc(effective_published_at),
             }
             _log_state(
                 cur,
@@ -565,18 +689,35 @@ def run_day10_scd_type2(db_url: str | None = None) -> dict[str, Any]:
     return {"run_day": 10, "sim_date": str(sim_date), "status": "HEALTHY", **details}
 
 
-def run_day15_dirty_data_wap(db_url: str | None = None) -> dict[str, Any]:
+def run_day15_dirty_data_wap(
+    db_url: str | None = None,
+    *,
+    now: datetime | None = None,
+    budget_hours: int = DEFAULT_FRESHNESS_BUDGET_HOURS,
+) -> dict[str, Any]:
     """Inject the Day 15 fixture, audit the candidate, and preserve published Gold."""
-    return _run_day15_wap(db_url, repair=False)
+    return _run_day15_wap(db_url, repair=False, now=now, budget_hours=budget_hours)
 
 
-def repair_day15_dirty_data_wap(db_url: str | None = None) -> dict[str, Any]:
+def repair_day15_dirty_data_wap(
+    db_url: str | None = None,
+    *,
+    now: datetime | None = None,
+    budget_hours: int = DEFAULT_FRESHNESS_BUDGET_HOURS,
+) -> dict[str, Any]:
     """Remove the known Day 15 fixture, retest the candidate, and publish on success."""
-    return _run_day15_wap(db_url, repair=True)
+    return _run_day15_wap(db_url, repair=True, now=now, budget_hours=budget_hours)
 
 
-def _run_day15_wap(db_url: str | None, *, repair: bool) -> dict[str, Any]:
+def _run_day15_wap(
+    db_url: str | None,
+    *,
+    repair: bool,
+    now: datetime | None = None,
+    budget_hours: int = DEFAULT_FRESHNESS_BUDGET_HOURS,
+) -> dict[str, Any]:
     sim_date = date(2025, 7, 15)
+    checked_at = _demo_timestamp(sim_date, now)
     dirty_rows = [
         (1001, 5, sim_date, "Completed", 420.00, 120.00),
         (1002, 8, sim_date, "Completed", 180.00, 60.00),
@@ -602,6 +743,7 @@ def _run_day15_wap(db_url: str | None, *, repair: bool) -> dict[str, Any]:
                 "FROM dbt_dev_dbt_gold.fct_orders_dbt"
             )
             lkg_count, lkg_rev = cur.fetchone()
+            prior_last_published_at = _read_last_published_at(cur, DEMO_H1_END)
             # Match only the injected demo fixture, including its nullable customer key.
             execute_values(
                 cur,
@@ -628,7 +770,8 @@ def _run_day15_wap(db_url: str | None, *, repair: bool) -> dict[str, Any]:
         if (not all_passed and not failed_checks) or (not repair and all_passed):
             raise RuntimeError("Day 15 did not produce its expected candidate test results.")
 
-        publish = repair and all_passed and bool(wap_checks) and not failed_checks
+        candidate_quality = "PASS" if (all_passed and bool(wap_checks) and not failed_checks) else "FAIL"
+        publish = repair and candidate_quality == "PASS"
         commands = ["dbt " + " ".join(checks)]
         if publish:
             publish_args = ["run", "--select", "fct_orders_dbt", "mart_scd_comparison"]
@@ -638,6 +781,53 @@ def _run_day15_wap(db_url: str | None, *, repair: bool) -> dict[str, Any]:
             commands.append("dbt " + " ".join(publish_args))
         else:
             commands.append("# Gold publish skipped: candidate checks did not pass")
+
+        # Advance publication watermark ONLY on a successful Gold publication (including 0-new-order refreshes).
+        effective_last_published_at = checked_at if publish else prior_last_published_at
+        with conn, conn.cursor() as cur:
+            _record_publication_status(
+                cur,
+                last_published_at=effective_last_published_at,
+                checked_at=checked_at,
+                budget_hours=budget_hours,
+            )
+
+        freshness_args = [
+            "test",
+            "--select",
+            FRESHNESS_TEST_NAME,
+            "--vars",
+            '{"run_day15_freshness_check": true}',
+        ]
+        freshness_ok, freshness_dbt_results = _invoke_dbt(
+            freshness_args,
+            db_url,
+            tests_only=True,
+            collect_elementary=True,
+        )
+        commands.append(f"dbt test --select {FRESHNESS_TEST_NAME} --vars 'run_day15_freshness_check: true'")
+        freshness_rule = next(
+            (r for r in freshness_dbt_results if r["test_or_model"] == FRESHNESS_TEST_NAME),
+            None,
+        )
+        if freshness_rule is None:
+            raise RuntimeError(
+                f"Day 15 freshness check '{FRESHNESS_TEST_NAME}' did not return a dbt test result."
+            )
+        age_hours = round((checked_at - effective_last_published_at).total_seconds() / 3600.0, 2)
+        freshness_passed = (
+            freshness_ok
+            and bool(freshness_rule["passed"])
+            and age_hours <= float(budget_hours)
+        )
+        publication_freshness = {
+            "status": "FRESH" if freshness_passed else "STALE",
+            "last_published_at": _format_utc(effective_last_published_at),
+            "checked_at": _format_utc(checked_at),
+            "age_hours": age_hours,
+            "budget_hours": int(budget_hours),
+            "dbt_results": freshness_dbt_results,
+        }
 
         with conn:
             with conn.cursor(cursor_factory=RealDictCursor) as audit_cur:
@@ -653,6 +843,20 @@ def _run_day15_wap(db_url: str | None, *, repair: bool) -> dict[str, Any]:
                     "FROM dbt_dev_dbt_gold.fct_orders_dbt"
                 )
                 gold_count, gold_rev = cur.fetchone()
+                cur.execute(
+                    """
+                    SELECT
+                        COUNT(*) FILTER (WHERE order_id IS NULL) AS null_order_ids,
+                        COUNT(*) - COUNT(DISTINCT order_id) - COUNT(*) FILTER (WHERE order_id IS NULL) AS duplicate_order_ids
+                    FROM dbt_dev_dbt_gold.fct_orders_dbt
+                    """
+                )
+                null_order_ids, duplicate_order_ids = cur.fetchone()
+                published_order_key_quality = (
+                    "PASS"
+                    if int(null_order_ids or 0) == 0 and int(duplicate_order_ids or 0) == 0
+                    else "FAIL"
+                )
                 status = "HEALTHY" if publish else "DEGRADED_LKG"
                 if publish:
                     event_type = "DAY15_DIRTY_DATA_WAP_RECOVERED"
@@ -675,8 +879,12 @@ def _run_day15_wap(db_url: str | None, *, repair: bool) -> dict[str, Any]:
                     "lkg_realized_revenue": float(lkg_rev or 0.0),
                     "gold_order_count": int(gold_count),
                     "gold_realized_revenue": float(gold_rev or 0.0),
-                    "staleness_hours": 14,
-                    "max_staleness_hours": 120,
+                    "candidate_quality": candidate_quality,
+                    "published_order_key_quality": published_order_key_quality,
+                    "publication_freshness": publication_freshness,
+                    "published_demo_at": publication_freshness["last_published_at"],
+                    "staleness_hours": age_hours,
+                    "max_staleness_hours": int(budget_hours),
                 }
                 run_id = _log_state(
                     cur,

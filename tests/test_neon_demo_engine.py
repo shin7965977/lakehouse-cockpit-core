@@ -93,6 +93,14 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
     assert r15["lkg_order_count"] == 560
     assert r15["gold_order_count"] == 560
     assert r15["gold_realized_revenue"] == r15["lkg_realized_revenue"]
+    assert r15["candidate_quality"] == "FAIL"
+    assert r15["published_order_key_quality"] == "PASS"
+    freshness = r15["publication_freshness"]
+    assert freshness["status"] == "STALE"
+    assert freshness["last_published_at"] == r10["published_demo_at"]
+    assert freshness["budget_hours"] == 24
+    assert freshness["dbt_results"][0]["test_or_model"] == "day15_published_orders_freshness"
+    assert freshness["dbt_results"][0]["violations"] == 1
     state15 = fetch_demo_state()
     assert state15["quarantine_count"] >= 5  # Populated dynamically by real `dbt test --store-failures`!
 
@@ -126,6 +134,7 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
         blocked_repair = repair_day15_dirty_data_wap()
         assert blocked_repair["published_to_gold"] is False
         assert blocked_repair["gold_order_count"] == 560
+        assert blocked_repair["publication_freshness"]["last_published_at"] == freshness["last_published_at"]
         assert any(
             "not_null_candidate_fct_orders_order_id" in row["dbt_audit_table"]
             for row in blocked_repair["failure_rows"]
@@ -137,6 +146,14 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
     assert recovered["status"] == "HEALTHY"
     assert recovered["published_to_gold"] is True
     assert recovered["gold_order_count"] == 560
+    assert recovered["gold_realized_revenue"] == r15["gold_realized_revenue"]
+    assert recovered["candidate_quality"] == "PASS"
+    assert recovered["published_order_key_quality"] == "PASS"
+    new_freshness = recovered["publication_freshness"]
+    assert new_freshness["status"] == "FRESH"
+    assert new_freshness["last_published_at"] > freshness["last_published_at"]
+    assert new_freshness["last_published_at"] == new_freshness["checked_at"]
+    assert new_freshness["dbt_results"][0]["passed"] is True
     state_recovered = fetch_demo_state()
     evidence = state_recovered["day15_failure_evidence"]
     assert evidence["run_id"] == r15["run_id"]
