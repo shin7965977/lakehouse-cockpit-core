@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -349,7 +352,7 @@ def test_fetch_elementary_evidence_queries_readonly_and_separates_frozen_snapsho
 def test_generate_elementary_report_preserves_existing_runs_without_rebuilding(
     monkeypatch, tmp_path
 ) -> None:
-    """Default report generation must run edr report directly without overwriting stored failing runs via dbt build."""
+    """Default report generation must register test definitions and render without overwriting stored failing runs via dbt build."""
     out_html = tmp_path / "elementary_report.html"
     commands: list[list[str]] = []
 
@@ -370,9 +373,13 @@ def test_generate_elementary_report_preserves_existing_runs_without_rebuilding(
         output_path=out_html,
     )
 
-    assert len(commands) == 1
-    assert commands[0][0] == "edr"
-    assert "report" in commands[0]
+    catalog, report = commands
+    assert catalog[3:5] == ["run-operation", "elementary.upload_dbt_tests"]
+    assert json.loads(catalog[-1]) == {
+        "run_day15_freshness_check": True,
+        "run_day20_checks": True,
+    }
+    assert report[:2] == ["edr", "report"]
     assert result["preserved_existing_runs"] is True
     assert result["preserved_failing_run"] is False
     assert result["dbt_exit_code"] is None
@@ -392,12 +399,13 @@ def test_generate_elementary_report_preserves_intentionally_failing_dbt_run_as_e
     def _fake_run(cmd, *, cwd=None, env=None, check=False, capture_output=False, text=False):
         commands.append(list(cmd))
         res = MagicMock()
-        if "dbt.cli.main" in cmd:
+        if "test" in cmd:
             res.returncode = 1  # Intentional dbt test failure
             res.stdout = "1 of 1 FAIL day20_realized_revenue_rule"
             res.stderr = ""
         else:
-            out_html.write_text("<html>elementary report with failure</html>", encoding="utf-8")
+            if cmd[0] == "edr":
+                out_html.write_text("<html>elementary report with failure</html>", encoding="utf-8")
             res.returncode = 0
             res.stdout = "edr report generated"
             res.stderr = ""
@@ -412,9 +420,10 @@ def test_generate_elementary_report_preserves_intentionally_failing_dbt_run_as_e
         allow_dbt_test_failure=True,
     )
 
-    assert len(commands) == 2
-    assert "dbt.cli.main" in commands[0]
-    assert commands[1][0] == "edr"
+    assert len(commands) == 3
+    assert "test" in commands[0]
+    assert "elementary.upload_dbt_tests" in commands[1]
+    assert commands[2][0] == "edr"
     assert result["dbt_exit_code"] == 1
     assert result["edr_exit_code"] == 0
     assert result["preserved_failing_run"] is True
@@ -429,7 +438,7 @@ def test_generate_elementary_report_fails_loud_when_edr_report_fails(
 
     def _fake_run(cmd, *, cwd=None, env=None, check=False, capture_output=False, text=False):
         res = MagicMock()
-        res.returncode = 2
+        res.returncode = 2 if cmd[0] == "edr" else 0
         res.stdout = ""
         res.stderr = "edr connection error"
         return res
@@ -522,7 +531,17 @@ def test_live_disposable_db_elementary_fail_and_recovery_evidence(tmp_path) -> N
         output_path=tmp_path / "disposable_elementary_report.html",
     )
     assert report_meta["edr_exit_code"] == 0
-    assert Path(report_meta["report_path"]).exists()
+    html = Path(report_meta["report_path"]).read_text(encoding="utf-8")
+    embedded_data = re.search(r"window\.elementaryData\s*=\s*JSON\.parse\(atob\('([^']+)'\)\)", html)
+    assert embedded_data is not None
+    report = json.loads(base64.b64decode(embedded_data.group(1)))
+    report_results = json.dumps(report["test_results"])
+    for test_name in (
+        "unique_candidate_fct_orders_order_id",
+        "day15_published_orders_freshness",
+        "day20_realized_revenue_rule",
+    ):
+        assert test_name in report_results
 
 
 

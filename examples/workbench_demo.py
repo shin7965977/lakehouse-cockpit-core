@@ -745,7 +745,7 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
             st_status = latest["status"]
             if st_status in ("HEALTHY", "CI_CHECKS_PASSED"):
                 st.success(f"**Day {run_day} ({latest['sim_date']}) — {latest['event_type']}**: {latest['summary']}")
-            elif st_status == "DEGRADED_LKG":
+            elif st_status in ("DEGRADED_LKG", "DEGRADED_OBSERVABILITY"):
                 st.warning(f"**Day {run_day} ({latest['sim_date']}) — {latest['event_type']}**: {latest['summary']}")
             else:
                 st.error(f"**Day {run_day} ({latest['sim_date']}) — {latest['event_type']}**: {latest['summary']}")
@@ -766,6 +766,7 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
 
             if "publication_freshness" in details:
                 freshness = details["publication_freshness"]
+                age_hours = freshness.get("age_hours")
                 q1, q2, q3 = st.columns(3)
                 q1.metric(
                     "Candidate Quality",
@@ -778,13 +779,18 @@ def _render_tab1_timeline(db_url: str, state: dict[str, Any]) -> None:
                 q3.metric(
                     "Publication Freshness",
                     freshness.get("status", "UNKNOWN"),
-                    delta=f"{freshness.get('age_hours', 0)}h / {freshness.get('budget_hours', 24)}h budget",
+                    delta=(
+                        f"{age_hours}h / {freshness['budget_hours']}h budget"
+                        if age_hours is not None else None
+                    ),
                     delta_color="normal" if freshness.get("status") == "FRESH" else "inverse",
                 )
                 st.caption(
-                    f"Last successful publication: `{freshness.get('last_published_at')}` · "
+                    f"Last successful publication: `{freshness.get('last_published_at') or 'No publication recorded'}` · "
                     f"Checked at (deterministic demo clock): `{freshness.get('checked_at')}`"
                 )
+                if freshness.get("error"):
+                    st.error(f"Publication freshness check: {freshness['error']}")
                 if freshness.get("dbt_results"):
                     st.markdown("#### dbt Publication Freshness Result (`day15_published_orders_freshness`)")
                     st.dataframe(pd.DataFrame(freshness["dbt_results"]), use_container_width=True, hide_index=True)

@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 from contextlib import closing
 
-from dotenv import load_dotenv
 import psycopg2
 import pytest
 
@@ -17,7 +15,6 @@ from services.neon_demo_engine import (
     build_jaffle_catalog,
     execute_neon_readonly,
     fetch_demo_state,
-    get_database_url,
     repair_day15_dirty_data_wap,
     reset_demo,
     run_day5_normal_refresh,
@@ -27,10 +24,6 @@ from services.neon_demo_engine import (
 )
 from services.query_spec import DataSourceRef, QuerySpec
 from services.sql_validator import validate_and_reconcile_sql
-
-ROOT = Path(__file__).resolve().parents[1]
-load_dotenv(ROOT / ".env")
-
 
 def test_baseline_seed_is_deterministic_and_complete() -> None:
     seed_a = _generate_baseline_data()
@@ -68,25 +61,29 @@ def test_jaffle_catalog_and_fanout_gate_block_1_to_n_join() -> None:
     assert "JOIN_FANOUT_RISK" in res.reason_codes
 
 
-@pytest.mark.skipif(not os.getenv("DATABASE_URL"), reason="DATABASE_URL not configured")
 def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
-    r0 = reset_demo()
+    disposable_url = (os.getenv("DISPOSABLE_NEON_DATABASE_URL") or "").strip()
+    shared_urls = {os.getenv(name, "").strip() for name in ("DATABASE_URL", "NEON_DATABASE_URL")}
+    if not disposable_url or disposable_url in shared_urls:
+        pytest.skip("DISPOSABLE_NEON_DATABASE_URL must be configured separately from shared databases.")
+
+    r0 = reset_demo(disposable_url)
     assert r0["status"] == "HEALTHY"
     assert r0["orders"] == 520
 
-    r5 = run_day5_normal_refresh()
+    r5 = run_day5_normal_refresh(disposable_url)
     assert r5["published_to_gold"] is True
     assert r5["gold_order_count"] == 545
 
-    r10 = run_day10_scd_type2()
+    r10 = run_day10_scd_type2(disposable_url)
     assert r10["upgraded_customers"] == 15
     assert r10["total_snapshot_rows"] == 135
-    state10 = fetch_demo_state()
+    state10 = fetch_demo_state(disposable_url)
     distortions = {row["customer_tier"]: row["historical_distortion"] for row in state10["scd_comparison"]}
     assert distortions["VIP"] > 0  # Naive SCD1 inflates historical VIP revenue
     assert distortions["Standard"] < 0  # Naive SCD1 deflates historical Standard revenue
 
-    r15 = run_day15_dirty_data_wap()
+    r15 = run_day15_dirty_data_wap(disposable_url)
     assert r15["published_to_gold"] is False
     assert r15["lkg_preserved"] is True
     assert r15["failed_check_count"] >= 3
@@ -101,10 +98,10 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
     assert freshness["budget_hours"] == 24
     assert freshness["dbt_results"][0]["test_or_model"] == "day15_published_orders_freshness"
     assert freshness["dbt_results"][0]["violations"] == 1
-    state15 = fetch_demo_state()
+    state15 = fetch_demo_state(disposable_url)
     assert state15["quarantine_count"] >= 5  # Populated dynamically by real `dbt test --store-failures`!
 
-    r20 = run_day20_semantic_drift_ci()
+    r20 = run_day20_semantic_drift_ci(disposable_url)
     assert r20["merge_allowed"] is False
     assert r20["delta_pct"] > 5.0
     assert r20["ci_gates"][0]["status"] == "PASS"  # Schema Contract passes
@@ -113,7 +110,7 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
     assert r20["dbt_results"][0]["test_or_model"] == "day20_realized_revenue_rule"
     assert r20["dbt_results"][0]["violations"] > 0
 
-    repaired = run_day20_semantic_drift_ci(restore_rule=True)
+    repaired = run_day20_semantic_drift_ci(disposable_url, restore_rule=True)
     assert repaired["status"] == "CI_CHECKS_PASSED"
     assert repaired["merge_allowed"] is True
     assert repaired["prod_revenue"] == r20["prod_revenue"] == repaired["pr_revenue"]
@@ -122,16 +119,16 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
     assert repaired["dbt_results"][0]["passed"] is True
     assert repaired["dbt_results"][0]["violations"] == 0
 
-    df = execute_neon_readonly("SELECT COUNT(*) AS cnt FROM fct_orders")
+    df = execute_neon_readonly("SELECT COUNT(*) AS cnt FROM fct_orders", db_url=disposable_url)
     assert int(df.iloc[0]["cnt"]) == 560  # Production still intact at LKG
 
     # Simulate an unrelated upstream error that the fixture repair must preserve.
-    with closing(psycopg2.connect(get_database_url())) as conn:
+    with closing(psycopg2.connect(disposable_url)) as conn:
         with conn, conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO raw.raw_orders VALUES (NULL, 1, '2025-07-16', 'Completed', 10.00, 2.00)"
             )
-        blocked_repair = repair_day15_dirty_data_wap()
+        blocked_repair = repair_day15_dirty_data_wap(disposable_url)
         assert blocked_repair["published_to_gold"] is False
         assert blocked_repair["gold_order_count"] == 560
         assert blocked_repair["publication_freshness"]["last_published_at"] == freshness["last_published_at"]
@@ -142,7 +139,7 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
         with conn, conn.cursor() as cur:
             cur.execute("DELETE FROM raw.raw_orders WHERE order_id IS NULL AND order_date = '2025-07-16'")
 
-    recovered = repair_day15_dirty_data_wap()
+    recovered = repair_day15_dirty_data_wap(disposable_url)
     assert recovered["status"] == "HEALTHY"
     assert recovered["published_to_gold"] is True
     assert recovered["gold_order_count"] == 560
@@ -154,7 +151,7 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
     assert new_freshness["last_published_at"] > freshness["last_published_at"]
     assert new_freshness["last_published_at"] == new_freshness["checked_at"]
     assert new_freshness["dbt_results"][0]["passed"] is True
-    state_recovered = fetch_demo_state()
+    state_recovered = fetch_demo_state(disposable_url)
     evidence = state_recovered["day15_failure_evidence"]
     assert evidence["run_id"] == r15["run_id"]
     assert evidence["rows"] == state15["quarantine_rows"]
@@ -163,5 +160,5 @@ def test_live_neon_day0_to_day20_lifecycle_and_reset() -> None:
     )
 
     # Leave Neon clean at Day 0
-    r_final = reset_demo()
+    r_final = reset_demo(disposable_url)
     assert r_final["orders"] == 520

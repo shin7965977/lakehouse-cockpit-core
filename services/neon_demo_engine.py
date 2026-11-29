@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
+from functools import wraps
 import json
 import os
 from pathlib import Path
@@ -112,6 +113,18 @@ def _connect(db_url: str | None = None):
     return psycopg2.connect(get_database_url(db_url))
 
 
+def _serialize_demo_writes(run):
+    @wraps(run)
+    def serialized(db_url=None, **kwargs):
+        # Session lock spans the separate dbt connections and their commits.
+        with closing(_connect(db_url)) as conn:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_lock(91015)")
+            return run(db_url, **kwargs)
+
+    return serialized
+
+
 def _set_dbt_env(db_url: str | None = None) -> None:
     parsed = urlparse(get_database_url(db_url))
     os.environ["NEON_HOST"] = parsed.hostname or ""
@@ -150,27 +163,46 @@ def _invoke_dbt(
 
     extra_vars = ["--vars", _FAST_DBT_VARS] if args[0] != "deps" and not collect_elementary else []
     res = runner.invoke([*args, *common, *extra_vars])
+    if res.exception is not None:
+        raise RuntimeError(f"dbt {args[0]} failed: {res.exception}")
     node_results: list[dict[str, Any]] = []
     if res.result is not None and hasattr(res.result, "results"):
         for r in res.result.results:
             node = getattr(r, "node", None)
             rtype = str(getattr(node, "resource_type", "")).lower()
-            if tests_only and "test" not in rtype:
+            status_val = str(getattr(r, "status", ""))
+            if tests_only and "test" not in rtype and status_val.lower() != "error":
                 continue
             node_name = getattr(node, "name", "") or getattr(node, "unique_id", "")
-            status_val = str(getattr(r, "status", ""))
             failures = getattr(r, "failures", 0)
             relation_name = getattr(node, "relation_name", "") or ""
             node_results.append(
                 {
                     "test_or_model": node_name,
                     "status": status_val,
+                    "message": getattr(r, "message", None),
                     "passed": status_val.lower() in ("pass", "success"),
                     "violations": int(failures) if failures is not None else 0,
                     "audit_table": relation_name if "dbt_test__audit" in relation_name else "",
+                    "audit_alias": getattr(node, "alias", None),
                 }
             )
     return bool(res.success), node_results
+
+
+def _dbt_failure_reason(results: list[dict[str, Any]]) -> str:
+    failures = [
+        result.get("message") or f"{result['test_or_model']}: {result['status']}"
+        for result in results
+        if not result["passed"]
+    ]
+    return " | ".join(failures) or "No failed dbt node details were returned."
+
+
+def _publish_gold(db_url: str | None, *models: str) -> None:
+    succeeded, results = _invoke_dbt(["run", "--select", *models], db_url)
+    if not succeeded:
+        raise RuntimeError(f"Gold publish failed: {_dbt_failure_reason(results)}")
 
 
 def _generate_baseline_data() -> dict[str, list[tuple[Any, ...]]]:
@@ -377,39 +409,17 @@ def _record_publication_status(
     )
 
 
-def _read_last_published_at(cur, fallback_date: date) -> datetime:
+def _read_last_published_at(cur) -> datetime | None:
     _ensure_publication_status_table(cur)
     cur.execute(
         "SELECT last_published_at FROM governance.publication_status WHERE table_name = %s",
         (PUBLISHED_ORDERS_TABLE,),
     )
     row = cur.fetchone()
-    if row and row[0] is not None:
-        val = row[0]
-        if isinstance(val, str):
-            val = datetime.fromisoformat(val.replace("Z", "+00:00"))
-        return _normalize_utc(val)
-    cur.execute(
-        """
-        SELECT sim_date
-        FROM governance.pipeline_runs
-        WHERE status = 'HEALTHY'
-          AND event_type IN (
-              'RESET_BASELINE',
-              'DAY5_NORMAL_REFRESH',
-              'DAY10_SCD_TYPE2_SNAPSHOT',
-              'DAY15_DIRTY_DATA_WAP_RECOVERED'
-          )
-        ORDER BY run_id DESC
-        LIMIT 1
-        """
-    )
-    run_row = cur.fetchone()
-    if run_row and run_row[0] is not None:
-        return _demo_timestamp(run_row[0])
-    return _demo_timestamp(fallback_date)
+    return _normalize_utc(row[0]) if row and row[0] is not None else None
 
 
+@_serialize_demo_writes
 def reset_demo(db_url: str | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     """Day 0: Reset raw tables & dbt schemas in Neon, then run real dbt snapshot + run + test."""
     seed = _generate_baseline_data()
@@ -528,6 +538,7 @@ def reset_demo(db_url: str | None = None, *, now: datetime | None = None) -> dic
     return {"run_day": 0, "status": "HEALTHY", **details}
 
 
+@_serialize_demo_writes
 def run_day5_normal_refresh(db_url: str | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     """Day 5: Insert 25 clean orders -> real dbt run candidate -> real dbt test --store-failures -> publish Gold."""
     sim_date = date(2025, 7, 5)
@@ -563,20 +574,16 @@ def run_day5_normal_refresh(db_url: str | None = None, *, now: datetime | None =
         tests_only=True,
     )
     if all_passed:
-        _invoke_dbt(["run", "--select", "fct_orders_dbt", "mart_scd_comparison"], db_url)
+        _publish_gold(db_url, "fct_orders_dbt", "mart_scd_comparison")
 
     with _connect(db_url) as conn:
         with conn.cursor() as cur:
             if all_passed:
                 _sync_gold_explore_views(cur)
                 effective_published_at = checked_at
+                _record_publication_status(cur, last_published_at=checked_at, checked_at=checked_at)
             else:
-                effective_published_at = _read_last_published_at(cur, DEMO_H1_END)
-            _record_publication_status(
-                cur,
-                last_published_at=effective_published_at,
-                checked_at=checked_at,
-            )
+                effective_published_at = _read_last_published_at(cur)
             cur.execute("SELECT COUNT(*), ROUND(SUM(realized_revenue)::numeric, 2) FROM dbt_dev_dbt_gold.fct_orders_dbt")
             total_orders, total_rev = cur.fetchone()
             details = {
@@ -590,7 +597,7 @@ def run_day5_normal_refresh(db_url: str | None = None, *, now: datetime | None =
                 "published_to_gold": all_passed,
                 "gold_order_count": int(total_orders),
                 "gold_realized_revenue": float(total_rev or 0.0),
-                "published_demo_at": _format_utc(effective_published_at),
+                "published_demo_at": _format_utc(effective_published_at) if effective_published_at else None,
             }
             _log_state(
                 cur,
@@ -609,6 +616,7 @@ def run_day5_normal_refresh(db_url: str | None = None, *, now: datetime | None =
     return {"run_day": 5, "sim_date": str(sim_date), "status": "HEALTHY" if all_passed else "DEGRADED_LKG", **details}
 
 
+@_serialize_demo_writes
 def run_day10_scd_type2(db_url: str | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     """Day 10: Update 15 customers in raw -> real `dbt snapshot` (SCD Type 2) -> rebuild mart_scd_comparison."""
     sim_date = date(2025, 7, 10)
@@ -646,28 +654,25 @@ def run_day10_scd_type2(db_url: str | None = None, *, now: datetime | None = Non
         conn.commit()
 
     # Consolidated real dbt snapshot + candidate WAP + Gold SCD comparison mart
-    all_passed, _ = _invoke_dbt(
+    all_passed, wap_checks = _invoke_dbt(
         ["build", "--select", "snap_customers_dbt", "dim_customers_dbt", "candidate_fct_orders", "--store-failures"],
         db_url,
         tests_only=True,
     )
     if all_passed:
-        _invoke_dbt(["run", "--select", "fct_orders_dbt", "mart_scd_comparison"], db_url)
+        _publish_gold(db_url, "fct_orders_dbt", "mart_scd_comparison")
     else:
-        _invoke_dbt(["run", "--select", "mart_scd_comparison"], db_url)
+        _publish_gold(db_url, "mart_scd_comparison")
+    status = "HEALTHY" if all_passed else "DEGRADED_LKG"
 
     with _connect(db_url) as conn:
         with conn.cursor() as cur:
             _sync_gold_explore_views(cur)
             if all_passed:
                 effective_published_at = checked_at
+                _record_publication_status(cur, last_published_at=checked_at, checked_at=checked_at)
             else:
-                effective_published_at = _read_last_published_at(cur, DEMO_H1_END)
-            _record_publication_status(
-                cur,
-                last_published_at=effective_published_at,
-                checked_at=checked_at,
-            )
+                effective_published_at = _read_last_published_at(cur)
             cur.execute("SELECT COUNT(*) FROM dbt_snapshots.snap_customers_dbt")
             total_snap_rows = int(cur.fetchone()[0])
             details = {
@@ -675,24 +680,29 @@ def run_day10_scd_type2(db_url: str | None = None, *, now: datetime | None = Non
                     "dbt snapshot",
                     "dbt run --select dim_customers_dbt candidate_fct_orders",
                     "dbt test --select candidate_fct_orders --store-failures",
-                    "dbt run --select fct_orders_dbt mart_scd_comparison",
+                    "dbt run --select fct_orders_dbt mart_scd_comparison"
+                    if all_passed else "dbt run --select mart_scd_comparison",
                 ],
                 "upgraded_customers": len(upgrade_ids),
                 "total_snapshot_rows": total_snap_rows,
                 "post_upgrade_orders_added": len(post_orders),
-                "published_demo_at": _format_utc(effective_published_at),
+                "published_demo_at": _format_utc(effective_published_at) if effective_published_at else None,
             }
             _log_state(
                 cur,
                 run_day=10,
                 sim_date=sim_date,
                 event_type="DAY10_SCD_TYPE2_SNAPSHOT",
-                status="HEALTHY",
-                summary=f"Day 10 real `dbt snapshot` executed: 15 Standard customers upgraded to VIP ({total_snap_rows} total SCD2 rows in dbt_snapshots.snap_customers_dbt).",
+                status=status,
+                summary=(
+                    f"Day 10 dbt snapshot recorded {total_snap_rows} SCD2 rows, and Gold was published."
+                    if all_passed
+                    else f"Day 10 candidate validation failed. Gold publication was skipped. {_dbt_failure_reason(wap_checks)}"
+                ),
                 details=details,
             )
         conn.commit()
-    return {"run_day": 10, "sim_date": str(sim_date), "status": "HEALTHY", **details}
+    return {"run_day": 10, "sim_date": str(sim_date), "status": status, **details}
 
 
 def run_day15_dirty_data_wap(
@@ -715,6 +725,7 @@ def repair_day15_dirty_data_wap(
     return _run_day15_wap(db_url, repair=True, now=now, budget_hours=budget_hours)
 
 
+@_serialize_demo_writes
 def _run_day15_wap(
     db_url: str | None,
     *,
@@ -732,10 +743,8 @@ def _run_day15_wap(
         (15003, None, sim_date, "Completed", 210.00, 70.00),
     ]
 
-    # Keep concurrent Day 15 actions from changing the candidate between audit and publish.
     with closing(_connect(db_url)) as conn:
         with conn, conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_lock(91015)")
             if repair:
                 cur.execute(
                     "SELECT status FROM governance.pipeline_runs WHERE run_day = 15 "
@@ -749,7 +758,7 @@ def _run_day15_wap(
                 "FROM dbt_dev_dbt_gold.fct_orders_dbt"
             )
             lkg_count, lkg_rev = cur.fetchone()
-            prior_last_published_at = _read_last_published_at(cur, DEMO_H1_END)
+            prior_last_published_at = _read_last_published_at(cur)
             # Match only the injected demo fixture, including its nullable customer key.
             execute_values(
                 cur,
@@ -778,6 +787,9 @@ def _run_day15_wap(
             collect_elementary=True,
         )
         failed_checks = [check for check in wap_checks if not check["passed"]]
+        failure_aliases = {
+            check.get("audit_alias") for check in failed_checks if check.get("violations", 0) > 0
+        }
         if (not all_passed and not failed_checks) or (not repair and all_passed):
             raise RuntimeError("Day 15 did not produce its expected candidate test results.")
 
@@ -785,70 +797,77 @@ def _run_day15_wap(
         publish = repair and candidate_quality == "PASS"
         commands = ["dbt " + " ".join(checks)]
         if publish:
-            publish_args = ["run", "--select", "fct_orders_dbt", "mart_scd_comparison"]
-            published, publish_results = _invoke_dbt(publish_args, db_url)
-            if not published:
-                raise RuntimeError(f"Day 15 Gold publish failed: {publish_results}")
-            commands.append("dbt " + " ".join(publish_args))
+            _publish_gold(db_url, "fct_orders_dbt", "mart_scd_comparison")
+            commands.append("dbt run --select fct_orders_dbt mart_scd_comparison")
         else:
             commands.append("# Gold publish skipped: candidate checks did not pass")
 
         # Advance publication watermark ONLY on a successful Gold publication (including 0-new-order refreshes).
         effective_last_published_at = checked_at if publish else prior_last_published_at
         with conn, conn.cursor() as cur:
-            _record_publication_status(
-                cur,
-                last_published_at=effective_last_published_at,
-                checked_at=checked_at,
-                budget_hours=budget_hours,
-            )
+            if publish:
+                _sync_gold_explore_views(cur)
+            if effective_last_published_at is not None:
+                _record_publication_status(
+                    cur,
+                    last_published_at=effective_last_published_at,
+                    checked_at=checked_at,
+                    budget_hours=budget_hours,
+                )
 
-        freshness_args = [
-            "test",
-            "--select",
-            FRESHNESS_TEST_NAME,
-            "--vars",
-            '{"run_day15_freshness_check": true}',
-        ]
-        freshness_ok, freshness_dbt_results = _invoke_dbt(
-            freshness_args,
-            db_url,
-            tests_only=True,
-            collect_elementary=True,
-        )
-        commands.append(f"dbt test --select {FRESHNESS_TEST_NAME} --vars 'run_day15_freshness_check: true'")
-        freshness_rule = next(
-            (r for r in freshness_dbt_results if r["test_or_model"] == FRESHNESS_TEST_NAME),
-            None,
-        )
-        if freshness_rule is None:
-            raise RuntimeError(
-                f"Day 15 freshness check '{FRESHNESS_TEST_NAME}' did not return a dbt test result."
-            )
-        age_hours = round((checked_at - effective_last_published_at).total_seconds() / 3600.0, 2)
-        freshness_passed = (
-            freshness_ok
-            and bool(freshness_rule["passed"])
-            and age_hours <= float(budget_hours)
-        )
+        age_hours = None
+        freshness_status = "UNKNOWN"
+        freshness_error = None
+        freshness_dbt_results = []
+        if effective_last_published_at is not None:
+            age = checked_at - effective_last_published_at
+            age_hours = round(age.total_seconds() / 3600.0, 2)
+            within_budget = age <= timedelta(hours=budget_hours)
+            freshness_args = [
+                "test", "--select", FRESHNESS_TEST_NAME, "--vars", '{"run_day15_freshness_check": true}'
+            ]
+            commands.append(f"dbt test --select {FRESHNESS_TEST_NAME} --vars 'run_day15_freshness_check: true'")
+            try:
+                freshness_ok, freshness_dbt_results = _invoke_dbt(
+                    freshness_args, db_url, tests_only=True, collect_elementary=True,
+                )
+                freshness_rule = next(
+                    (r for r in freshness_dbt_results if r["test_or_model"] == FRESHNESS_TEST_NAME), None
+                )
+                expected_status = "pass" if within_budget else "fail"
+                if freshness_rule is None:
+                    freshness_error = f"dbt did not return {FRESHNESS_TEST_NAME}. {_dbt_failure_reason(freshness_dbt_results)}"
+                elif (
+                    freshness_rule["status"].lower() != expected_status
+                    or freshness_ok != within_budget
+                    or any(r["status"].lower() == "error" for r in freshness_dbt_results)
+                ):
+                    freshness_error = f"dbt freshness check did not complete as expected. {_dbt_failure_reason(freshness_dbt_results)}"
+                else:
+                    freshness_status = "FRESH" if within_budget else "STALE"
+            except RuntimeError as exc:
+                freshness_error = str(exc)
+        if freshness_error:
+            freshness_status = "ERROR"
         publication_freshness = {
-            "status": "FRESH" if freshness_passed else "STALE",
-            "last_published_at": _format_utc(effective_last_published_at),
+            "status": freshness_status,
+            "last_published_at": (
+                _format_utc(effective_last_published_at) if effective_last_published_at is not None else None
+            ),
             "checked_at": _format_utc(checked_at),
             "age_hours": age_hours,
             "budget_hours": int(budget_hours),
             "dbt_results": freshness_dbt_results,
+            "error": freshness_error,
         }
 
         with conn:
             with conn.cursor(cursor_factory=RealDictCursor) as audit_cur:
                 failure_rows = [
                     row for row in _fetch_dbt_audit_failures(audit_cur)
-                    if "candidate_fct_orders" in row["dbt_audit_table"]
+                    if row["dbt_audit_table"] in failure_aliases
                 ] if failed_checks else []
             with conn.cursor() as cur:
-                if publish:
-                    _sync_gold_explore_views(cur)
                 cur.execute(
                     "SELECT COUNT(*), ROUND(SUM(realized_revenue)::numeric, 2) "
                     "FROM dbt_dev_dbt_gold.fct_orders_dbt"
@@ -872,6 +891,9 @@ def _run_day15_wap(
                 if publish:
                     event_type = "DAY15_DIRTY_DATA_WAP_RECOVERED"
                     summary = "Day 15 repair passed the same candidate checks and published Gold."
+                    if freshness_error:
+                        status = "DEGRADED_OBSERVABILITY"
+                        summary += f" Freshness check failed to execute: {freshness_error}"
                 elif repair:
                     event_type = "DAY15_DIRTY_DATA_WAP_RETRY_BLOCK"
                     summary = "Day 15 repair did not pass candidate checks. Gold remains at Last-Known-Good."
@@ -908,6 +930,7 @@ def _run_day15_wap(
                 )
     return {"run_day": 15, "run_id": run_id, "sim_date": str(sim_date), "status": status, **details}
 
+@_serialize_demo_writes
 def run_day20_semantic_drift_ci(
     db_url: str | None = None, *, restore_rule: bool = False
 ) -> dict[str, Any]:
@@ -917,8 +940,6 @@ def run_day20_semantic_drift_ci(
 
     with closing(_connect(db_url)) as conn:
         with conn.cursor() as cur:
-            # dbt tests the committed candidate from a separate connection.
-            cur.execute("SELECT pg_advisory_lock(20250720)")
             if restore_rule:
                 cur.execute(
                     """
@@ -1434,6 +1455,37 @@ def generate_elementary_report(
                     f"dbt command failed (exit={dbt_exit_code}): {' '.join(dbt_cmd)}\n{dbt_res.stderr or dbt_res.stdout}"
                 )
             preserved_failing_run = True
+
+    # These tests are enabled only for their scenarios. Register both definitions so
+    # Elementary can join previously stored results to the report's test catalog.
+    catalog_cmd = [
+        sys.executable,
+        "-m",
+        "dbt.cli.main",
+        "run-operation",
+        "elementary.upload_dbt_tests",
+        "--project-dir",
+        str(DBT_PROJECT_DIR),
+        "--profiles-dir",
+        str(DBT_PROJECT_DIR),
+        "--args",
+        '{"should_commit": true}',
+        "--vars",
+        '{"run_day15_freshness_check": true, "run_day20_checks": true}',
+    ]
+    catalog_res = subprocess.run(
+        catalog_cmd,
+        cwd=str(DBT_PROJECT_DIR),
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if catalog_res.returncode:
+        raise RuntimeError(
+            "Elementary test catalog update failed: "
+            f"{catalog_res.stderr or catalog_res.stdout}"
+        )
 
     edr_cmd = [
         "edr",
