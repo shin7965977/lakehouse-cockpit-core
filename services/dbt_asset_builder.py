@@ -245,10 +245,23 @@ def build_dbt_and_lightdash_bundle(
     measure_cols = list(agg_map.keys())
     all_cols = list(dict.fromkeys(dim_cols + measure_cols))
 
-    # 3. Enforced dbt Data Contract (schema.yml)
+    # 3. Enforced dbt Data Contract (schema.yml) — dialect-native types (BigQuery uses STRING/FLOAT64)
+    is_bq = query_spec.dialect == "bigquery"
+    default_num_type = "FLOAT64" if is_bq else "double"
+    default_str_type = "STRING" if is_bq else "varchar"
     schema_columns = []
     for col in all_cols:
-        dtype = col_types.get(col, "double" if col in agg_map else "varchar")
+        raw_dtype = col_types.get(col)
+        if raw_dtype:
+            dtype = (
+                "FLOAT64"
+                if is_bq and raw_dtype.lower() in ("double", "float", "float64", "numeric", "decimal")
+                else "STRING"
+                if is_bq and raw_dtype.lower() in ("varchar", "text", "string")
+                else raw_dtype
+            )
+        else:
+            dtype = default_num_type if col in agg_map else default_str_type
         col_entry: dict[str, object] = {
             "name": col,
             "data_type": dtype,
