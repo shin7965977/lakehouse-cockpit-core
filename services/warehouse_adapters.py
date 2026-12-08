@@ -30,6 +30,7 @@ class ExecutionResult(BaseModel):
     row_count: int = 0
     explain_plan: str = ""
     source_label: str = ""
+    dry_run_bytes: int | None = None
 
 
 class WarehouseAdapter(Protocol):
@@ -216,3 +217,174 @@ class PostgresAdapter:
                 "POSTGRES_DRIVER_MISSING",
                 "PostgreSQL driver (`psycopg` or `psycopg2`) is not installed.",
             )
+
+
+class BigQueryAdapter:
+    """Read-Only BigQuery WarehouseAdapter with mandatory dry_run=True cost guardrail (Fail-Loud)."""
+
+    dialect = "bigquery"
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+        max_bytes_billed: int | None = None,
+        client: Any | None = None,
+    ) -> None:
+        self.project_id = (
+            project_id
+            if project_id is not None
+            else os.getenv("ERP_BQ_PROJECT_ID", os.getenv("GOOGLE_CLOUD_PROJECT", "yubon-erp"))
+        ).strip()
+        self.location = (
+            location if location is not None else os.getenv("ERP_BQ_LOCATION", "asia-southeast1")
+        ).strip()
+        default_cap = int(os.getenv("ERP_BQ_MAX_BYTES_BILLED", str(100 * 1024 * 1024)))
+        self.max_bytes_billed = int(max_bytes_billed if max_bytes_billed is not None else default_cap)
+        self._injected_client = client
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "dialect": "bigquery",
+            "read_only": True,
+            "supports_explain": True,
+            "project_id": self.project_id,
+            "location": self.location,
+            "max_bytes_billed": self.max_bytes_billed,
+            "driver_installed": bool(importlib.util.find_spec("google.cloud.bigquery")),
+        }
+
+    def _get_client(self) -> tuple[Any, Any]:
+        if self._injected_client is not None:
+            return self._injected_client, None
+        if not importlib.util.find_spec("google.cloud.bigquery"):
+            raise WarehouseAdapterError(
+                "BIGQUERY_DRIVER_MISSING",
+                "google-cloud-bigquery is not installed. Refusing to fall back silently.",
+            )
+        import json as _json
+        from google.cloud import bigquery
+
+        sa_json = os.getenv("ERP_BQ_SERVICE_ACCOUNT_JSON", "").strip()
+        try:
+            if sa_json:
+                from google.oauth2 import service_account
+
+                info = _json.loads(sa_json)
+                creds = service_account.Credentials.from_service_account_info(
+                    info,
+                    scopes=["https://www.googleapis.com/auth/bigquery.readonly"],
+                )
+                client = bigquery.Client(
+                    project=self.project_id or info.get("project_id"),
+                    credentials=creds,
+                    location=self.location,
+                )
+            else:
+                client = bigquery.Client(project=self.project_id or None, location=self.location)
+            return client, bigquery
+        except Exception as exc:
+            raise WarehouseAdapterError(
+                "BIGQUERY_AUTH_FAILED",
+                f"Failed to initialize BigQuery read-only client: {exc}",
+            ) from exc
+
+    def _build_job_config(self, bigquery_mod: Any, *, dry_run: bool) -> Any:
+        if bigquery_mod is None:
+            return {
+                "dry_run": dry_run,
+                "use_query_cache": True,
+                "maximum_bytes_billed": self.max_bytes_billed,
+            }
+        return bigquery_mod.QueryJobConfig(
+            dry_run=dry_run,
+            use_query_cache=True,
+            maximum_bytes_billed=self.max_bytes_billed,
+        )
+
+    def dry_run(self, sql: str) -> int:
+        """Execute a BigQuery dry_run=True check and return total_bytes_processed (Fail-Loud on cap overrun)."""
+        clean_sql = (sql or "").strip().rstrip(";")
+        if not clean_sql:
+            raise WarehouseAdapterError("EMPTY_SQL", "SQL query cannot be empty.")
+        client, bq_mod = self._get_client()
+        try:
+            job = client.query(
+                clean_sql,
+                job_config=self._build_job_config(bq_mod, dry_run=True),
+                location=self.location,
+            )
+            scanned = int(getattr(job, "total_bytes_processed", 0) or 0)
+        except WarehouseAdapterError:
+            raise
+        except Exception as exc:
+            raise WarehouseAdapterError(
+                "BIGQUERY_DRY_RUN_FAILED",
+                f"BigQuery dry-run failed: {exc}",
+            ) from exc
+
+        if scanned > self.max_bytes_billed:
+            raise WarehouseAdapterError(
+                "DRY_RUN_LIMIT_EXCEEDED",
+                (
+                    f"BigQuery dry-run estimated {scanned:,} bytes, exceeding the "
+                    f"safety cap of {self.max_bytes_billed:,} bytes. Query blocked."
+                ),
+            )
+        return scanned
+
+    def explain(self, sql: str) -> str:
+        scanned = self.dry_run(sql)
+        return (
+            f"BigQuery Dry-Run OK (project={self.project_id}, location={self.location}, "
+            f"estimated_bytes={scanned:,}, cap={self.max_bytes_billed:,})"
+        )
+
+    def execute_readonly(self, sql: str, max_rows: int = 100) -> ExecutionResult:
+        clean_sql = (sql or "").strip().rstrip(";")
+        bounded_limit = max(1, min(1000, int(max_rows)))
+        scanned = self.dry_run(clean_sql)
+        client, bq_mod = self._get_client()
+        wrapped = f"SELECT * FROM ({clean_sql}) AS _ae_bq_sandbox LIMIT {bounded_limit}"
+        try:
+            job = client.query(
+                wrapped,
+                job_config=self._build_job_config(bq_mod, dry_run=False),
+                location=self.location,
+            )
+            result_iter = job.result()
+            rows: list[dict[str, Any]] = []
+            columns: list[str] = []
+            for row in result_iter:
+                rec = dict(row.items()) if hasattr(row, "items") else dict(row)
+                if not columns:
+                    columns = list(rec.keys())
+                clean_rec: dict[str, Any] = {}
+                for k, v in rec.items():
+                    if hasattr(v, "isoformat"):
+                        clean_rec[k] = v.isoformat()
+                    elif isinstance(v, (int, float, str, bool)) or v is None:
+                        clean_rec[k] = v
+                    else:
+                        clean_rec[k] = float(v) if hasattr(v, "__float__") else str(v)
+                rows.append(clean_rec)
+            return ExecutionResult(
+                dialect="bigquery",
+                columns=columns,
+                rows=rows,
+                row_count=len(rows),
+                explain_plan=(
+                    f"BigQuery Dry-Run OK (estimated_bytes={scanned:,}, "
+                    f"location={self.location}, limit={bounded_limit})"
+                ),
+                source_label=f"bigquery://{self.project_id} ({self.location})",
+                dry_run_bytes=scanned,
+            )
+        except WarehouseAdapterError:
+            raise
+        except Exception as exc:
+            raise WarehouseAdapterError(
+                "BIGQUERY_EXECUTION_FAILED",
+                f"BigQuery read-only execution failed: {exc}",
+            ) from exc

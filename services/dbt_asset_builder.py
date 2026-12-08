@@ -183,7 +183,11 @@ def build_dbt_and_lightdash_bundle(
     #    and extract upstream tables + output columns even when query_spec uses raw_sql_override.
     raw_sql = query_spec.compile_sql()
     cleaned_raw = raw_sql.strip().rstrip(";")
-    sql_dialect = "postgres" if query_spec.dialect == "postgres" else "duckdb"
+    sql_dialect = (
+        query_spec.dialect
+        if query_spec.dialect in ("postgres", "bigquery")
+        else "duckdb"
+    )
     parsed_ast: exp.Expression | None = None
     try:
         parsed_ast = sqlglot.parse_one(cleaned_raw, read=sql_dialect)
@@ -209,7 +213,7 @@ def build_dbt_and_lightdash_bundle(
         # Only replace table references in FROM/JOIN clauses so qualified column prefixes like
         # `"sales_orders"."id"` are preserved cleanly as valid SQL.
         dbt_body = re.sub(
-            rf'(\b(?:FROM|JOIN)\s+)(?:"{re.escape(rel)}"|\b{re.escape(rel)}\b)',
+            rf'(\b(?:FROM|JOIN)\s+)(?:`[^`]*\.?{re.escape(rel)}`|"{re.escape(rel)}"|\b(?:[a-zA-Z0-9_-]+\.)*{re.escape(rel)}\b)',
             rf"\1{{{{ ref('{rel}') }}}}",
             dbt_body,
             flags=re.IGNORECASE,

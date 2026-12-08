@@ -19,7 +19,7 @@ CertificationLabel = Literal[
     "APPROVED_ASSET",
 ]
 QueryPurpose = Literal["ad_hoc", "long_term"]
-QueryDialect = Literal["duckdb", "postgres"]
+QueryDialect = Literal["duckdb", "postgres", "bigquery"]
 ValidationStatus = Literal["pending", "valid", "invalid", "blocked"]
 AggFunc = Literal["SUM", "AVG", "COUNT", "COUNT_DISTINCT", "MIN", "MAX"]
 FilterOp = Literal[

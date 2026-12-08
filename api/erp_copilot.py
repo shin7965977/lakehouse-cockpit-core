@@ -1,0 +1,645 @@
+"""Stage 4 Cloud Run FastAPI Control Plane & Standalone ERP Governance Workbench."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+
+from services.dbt_asset_builder import build_dbt_and_lightdash_bundle
+from services.erp_bigquery_catalog import (
+    DEFAULT_BQ_LOCATION,
+    DEFAULT_BQ_PROJECT,
+    build_erp_semantic_manifest,
+    validate_erp_bigquery_sql,
+)
+from services.erp_handoff import HandoffTokenError, decode_handoff_token, encode_handoff_token
+from services.query_spec import DataSourceRef, QuerySpec
+from services.release_orchestrator import orchestrate_draft_pr
+from services.warehouse_adapters import BigQueryAdapter, WarehouseAdapterError
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WORKBENCH_HTML_PATH = REPO_ROOT / "api" / "erp_workbench.html"
+load_dotenv(REPO_ROOT / ".env")
+
+DEFAULT_GEMINI_MODEL = os.getenv("ERP_GEMINI_MODEL", os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
+RATE_LIMIT_MAX_REQUESTS = 20
+RATE_LIMIT_WINDOW_SECONDS = 60
+MAX_QUESTION_LENGTH = 500
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+@dataclass
+class LLMReply:
+    text: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    model: str = DEFAULT_GEMINI_MODEL
+
+
+class CopilotLLM(Protocol):
+    def generate(self, system_prompt: str, user_prompt: str, *, json_mode: bool = False) -> LLMReply: ...
+
+
+class GeminiCopilotLLM:
+    """Live Google Gemini client (Fail-Loud when GEMINI_API_KEY is missing)."""
+
+    def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
+        from google import genai
+        from google.genai import types
+
+        self._api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+        if not self._api_key:
+            raise RuntimeError("Missing GEMINI_API_KEY environment variable (Fail-Loud).")
+        self._model = (model or DEFAULT_GEMINI_MODEL).strip()
+        self._client = genai.Client(api_key=self._api_key)
+        self._types = types
+
+    def generate(self, system_prompt: str, user_prompt: str, *, json_mode: bool = False) -> LLMReply:
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "temperature": 0.0,
+        }
+        if json_mode:
+            cfg_kwargs["response_mime_type"] = "application/json"
+        resp = self._client.models.generate_content(
+            model=self._model,
+            contents=user_prompt,
+            config=self._types.GenerateContentConfig(**cfg_kwargs),
+        )
+        usage = getattr(resp, "usage_metadata", None)
+        return LLMReply(
+            text=(resp.text or "").strip(),
+            input_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
+            output_tokens=int(getattr(usage, "candidates_token_count", 0) or 0),
+            model=self._model,
+        )
+
+
+def _extract_json(text: str) -> dict[str, Any]:
+    cleaned = (text or "").strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if fence:
+        cleaned = fence.group(1)
+    else:
+        brace = re.search(r"(\{.*\})", cleaned, re.DOTALL)
+        if brace:
+            cleaned = brace.group(1)
+    return json.loads(cleaned)
+
+
+def _coerce_num(val: Any) -> float | str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    cleaned = s.replace(",", "").replace("NT$", "").replace("TWD", "").replace("$", "").replace("%", "").strip()
+    try:
+        return float(cleaned)
+    except ValueError:
+        return s
+
+
+def _check_rate_limit(client_ip: str) -> None:
+    now = time.time()
+    bucket = _rate_buckets[client_ip]
+    while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SECONDS:
+        bucket.popleft()
+    if len(bucket) >= RATE_LIMIT_MAX_REQUESTS:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded ({RATE_LIMIT_MAX_REQUESTS} req/{RATE_LIMIT_WINDOW_SECONDS}s).",
+        )
+    bucket.append(now)
+
+
+def _log_langfuse(
+    *,
+    question: str,
+    tenant_id: int,
+    status: str,
+    sql: str | None,
+    answer: str,
+    checks: dict[str, Any],
+    dry_run_bytes: int | None,
+    latency_ms: int,
+) -> dict[str, str | None]:
+    pk = os.getenv("LANGFUSE_PUBLIC_KEY", "").strip()
+    sk = os.getenv("LANGFUSE_SECRET_KEY", "").strip()
+    host = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com").strip()
+    if not pk or not sk:
+        return {"trace_id": None, "trace_url": None}
+    try:
+        from langfuse import Langfuse
+
+        lf = Langfuse(public_key=pk, secret_key=sk, host=host)
+        with lf.start_as_current_observation(
+            as_type="span",
+            name="erp-stage4-copilot-ask",
+            input={"question": question, "tenant_id": tenant_id},
+            metadata={
+                "status": status,
+                "sql": sql,
+                "dry_run_bytes": dry_run_bytes,
+                "latency_ms": latency_ms,
+            },
+        ) as span:
+            span.update(output={"answer": answer, "checks": checks})
+            for cname, score_name in (
+                ("structured", "structured_pass"),
+                ("sql", "sql_check_pass"),
+                ("faithfulness", "faithfulness_pass"),
+            ):
+                chk = checks.get(cname)
+                if isinstance(chk, dict):
+                    lf.score_current_trace(
+                        name=score_name,
+                        value=1.0 if chk.get("passed") else 0.0,
+                        comment=str(chk.get("reason", "")),
+                    )
+            trace_id = lf.get_current_trace_id()
+            trace_url = lf.get_trace_url(trace_id=trace_id) if trace_id else None
+        lf.flush()
+        return {"trace_id": trace_id, "trace_url": trace_url}
+    except Exception:
+        return {"trace_id": None, "trace_url": None}
+
+
+class HistoryTurn(BaseModel):
+    role: str
+    text: str
+
+
+class AskContext(BaseModel):
+    page: str = "Executive Report"
+    dataset: str = "erp_gold"
+    active_filters: dict[str, Any] = Field(default_factory=dict)
+    certified_metrics: list[str] = Field(default_factory=list)
+
+
+class AskRequest(BaseModel):
+    question: str = Field(..., min_length=1)
+    tenant_id: int = Field(default=1, ge=1)
+    context: AskContext = Field(default_factory=AskContext)
+    history: list[HistoryTurn] = Field(default_factory=list)
+
+
+class DecodeHandoffRequest(BaseModel):
+    token: str = Field(..., min_length=5)
+
+
+class ProposeBundleRequest(BaseModel):
+    question: str = Field(..., min_length=1)
+    sql: str = Field(..., min_length=5)
+    model_name: str = Field(default="mart_erp_custom_proposal")
+    grain: list[str] = Field(default_factory=lambda: ["tenant_id"])
+    tenant_id: int = Field(default=1, ge=1)
+    business_owner: str = Field(default="finance-analytics@yubon.erp")
+
+
+def _build_stage1_prompt(manifest: dict[str, Any], tenant_id: int) -> str:
+    return (
+        "You are Yubon ERP's Governed BigQuery Analytics Copilot.\n"
+        "Strict Rules:\n"
+        f"1. ONLY query the 7 certified BigQuery tables in `{manifest['project_id']}` listed below.\n"
+        f"2. For any of the 5 business marts (`mart_executive_monthly_pl`, `mart_sales_customer_performance`, "
+        f"`mart_procurement_supplier_spend`, `fct_invoices`, `mart_customer_rfm`), you MUST include a top-level "
+        f"`WHERE tenant_id = {tenant_id}` predicate.\n"
+        "3. Use BigQuery Standard SQL syntax with backticked full table names.\n"
+        "4. If the user asks for a metric, table, or external dataset NOT covered by the 7 certified tables "
+        "(e.g., HR payroll, inventory stockouts, ad spend, or a new uncertified KPI), set status='SEMANTIC_GAP' "
+        "and explain what is missing instead of inventing tables.\n\n"
+        f"CERTIFIED ERP BIGQUERY MANIFEST:\n{json.dumps(manifest, indent=2)}\n\n"
+        "Return ONLY valid JSON:\n"
+        '{"status": "ANSWER" | "SEMANTIC_GAP", '
+        '"sql": "<single BigQuery SELECT or null>", '
+        '"gap_reason": "<string or null>", '
+        '"suggested_model_name": "<snake_case mart name, e.g. mart_dept_budget_variance>", '
+        '"grain": ["<grain column 1>", "..."]}'
+    )
+
+
+def _evaluate_sql_grounding(rows: list[dict[str, Any]], primary_value: float | str | None, metrics: list[dict[str, Any]]) -> dict[str, Any]:
+    if not rows:
+        return {"passed": False, "reason": "BigQuery returned 0 rows."}
+    sql_nums: list[float] = []
+    for r in rows:
+        for v in r.values():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                sql_nums.append(float(v))
+    check_vals: list[float] = []
+    if isinstance(primary_value, (int, float)):
+        check_vals.append(float(primary_value))
+    for m in metrics:
+        if isinstance(m.get("value"), (int, float)):
+            check_vals.append(float(m["value"]))
+    if not check_vals or not sql_nums:
+        return {"passed": True, "reason": f"BigQuery executed safely ({len(rows)} row(s))."}
+    ungrounded = [
+        v for v in check_vals if not any(abs(abs(v) - abs(s)) <= 0.1 or abs(abs(v) - abs(s * 100.0)) <= 0.1 for s in sql_nums)
+    ]
+    if ungrounded:
+        return {"passed": False, "reason": f"Value(s) {ungrounded[:3]} not found in BigQuery result rows."}
+    return {"passed": True, "reason": f"All {len(check_vals)} reported figure(s) verified in BigQuery rows."}
+
+
+def _judge_faithfulness(
+    llm: CopilotLLM,
+    *,
+    question: str,
+    rows: list[dict[str, Any]],
+    primary_value: float | str | None,
+    unit: str | None,
+    metrics: list[dict[str, Any]],
+    answer: str,
+) -> dict[str, Any]:
+    judge_sys = (
+        "You are a strict ERP financial QA Faithfulness Judge.\n"
+        "Verify whether `answer` faithfully reflects `sql_rows`, `primary_value`, `unit`, and `metrics`:\n"
+        "- FAIL if `answer` flips signs (e.g. calling a loss a profit), uses the wrong unit, or invents numbers absent from `sql_rows`.\n"
+        'Return ONLY valid JSON: {"faithful": true|false, "reason": "<max 14 words>"}.'
+    )
+    payload = {
+        "question": question,
+        "sql_rows": rows[:8],
+        "primary_value": primary_value,
+        "unit": unit,
+        "metrics": metrics[:6],
+        "answer": answer,
+    }
+    try:
+        res = llm.generate(judge_sys, json.dumps(payload, ensure_ascii=False), json_mode=True)
+        parsed = _extract_json(res.text)
+        if isinstance(parsed.get("faithful"), bool):
+            return {
+                "passed": parsed["faithful"],
+                "reason": str(parsed.get("reason") or ("Faithful to BigQuery rows." if parsed["faithful"] else "Unfaithful narrative.")),
+            }
+        return {"passed": False, "reason": "Judge response missing boolean 'faithful' (Fail-Loud)."}
+    except Exception as exc:
+        return {"passed": False, "reason": f"Faithfulness judge error (Fail-Loud): {exc}"}
+
+
+def create_erp_copilot_app(
+    *,
+    llm_client: CopilotLLM | None = None,
+    bq_adapter: BigQueryAdapter | None = None,
+    handoff_secret: str | None = None,
+) -> FastAPI:
+    app = FastAPI(
+        title="Yubon ERP Stage 4 — AI Copilot Control Plane & Governance Workbench",
+        version="4.0.0",
+    )
+    app.state.llm_client = llm_client
+    app.state.bq_adapter = bq_adapter or BigQueryAdapter()
+    app.state.handoff_secret = handoff_secret
+
+    extra_origins = [o.strip() for o in os.getenv("ERP_CORS_ORIGINS", "").split(",") if o.strip()]
+    allow_origins = list(
+        dict.fromkeys(
+            [
+                "https://yubon-erp-evidence-bi.vercel.app",
+                "http://localhost:3000",
+                "http://localhost:5173",
+                "http://127.0.0.1:3000",
+                *extra_origins,
+            ]
+        )
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=allow_origins,
+        allow_origin_regex=r"^https://yubon-erp-evidence-[a-z0-9-]+\.vercel\.app$",
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization"],
+    )
+
+    manifest = build_erp_semantic_manifest()
+
+    def _get_llm() -> CopilotLLM:
+        if app.state.llm_client is not None:
+            return app.state.llm_client
+        try:
+            return GeminiCopilotLLM()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": "erp-copilot-control-plane",
+            "bq_project": app.state.bq_adapter.project_id or DEFAULT_BQ_PROJECT,
+            "bq_location": app.state.bq_adapter.location or DEFAULT_BQ_LOCATION,
+            "certified_tables": len(manifest["certified_tables"]),
+            "model": DEFAULT_GEMINI_MODEL,
+        }
+
+    @app.get("/", response_class=HTMLResponse)
+    def serve_workbench() -> HTMLResponse:
+        if not WORKBENCH_HTML_PATH.exists():
+            raise HTTPException(status_code=500, detail="Standalone ERP Governance Workbench UI missing.")
+        return HTMLResponse(content=WORKBENCH_HTML_PATH.read_text(encoding="utf-8"))
+
+    @app.post("/api/ask")
+    def ask_erp_copilot(payload: AskRequest, request: Request) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        q_text = payload.question.strip()
+        if len(q_text) > MAX_QUESTION_LENGTH:
+            raise HTTPException(status_code=400, detail=f"Question exceeds {MAX_QUESTION_LENGTH} characters.")
+
+        client_ip = request.client.host if request.client else "unknown"
+        _check_rate_limit(client_ip)
+
+        llm = _get_llm()
+        recent_history = [h.model_dump() for h in payload.history[-6:]]  # Up to 3 user/assistant turns
+        s1_sys = _build_stage1_prompt(manifest, payload.tenant_id)
+        s1_user = json.dumps(
+            {
+                "question": q_text,
+                "tenant_id": payload.tenant_id,
+                "page": payload.context.page,
+                "active_filters": payload.context.active_filters,
+                "recent_history": recent_history,
+            },
+            ensure_ascii=False,
+        )
+
+        try:
+            s1_res = llm.generate(s1_sys, s1_user, json_mode=True)
+            s1_parsed = _extract_json(s1_res.text)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Stage 1 SQL generation failed (Fail-Loud): {exc}") from exc
+
+        status = str(s1_parsed.get("status", "ANSWER")).upper()
+        sql = s1_parsed.get("sql")
+        suggested_model = str(s1_parsed.get("suggested_model_name") or "mart_erp_custom_metric")
+        grain = s1_parsed.get("grain") if isinstance(s1_parsed.get("grain"), list) and s1_parsed.get("grain") else ["tenant_id"]
+
+        base_url = str(request.base_url).rstrip("/")
+
+        if status == "SEMANTIC_GAP" or not sql:
+            gap_reason = str(
+                s1_parsed.get("gap_reason")
+                or "Requested metric or table is not yet covered by the 7 certified ERP BigQuery Gold tables."
+            )
+            handoff_data = {
+                "question": q_text,
+                "tenant_id": payload.tenant_id,
+                "page": payload.context.page,
+                "active_filters": payload.context.active_filters,
+                "gap_status": "SEMANTIC_GAP",
+                "gap_reason": gap_reason,
+                "sql": "",
+                "referenced_tables": [],
+                "suggested_model_name": suggested_model,
+                "grain": grain,
+            }
+            token = encode_handoff_token(handoff_data, secret=app.state.handoff_secret)
+            checks = {
+                "structured": {"passed": True, "reason": "Explicit SEMANTIC_GAP triage returned."},
+                "sql": {"passed": True, "reason": "N/A (Blocked before BigQuery execution)."},
+                "faithfulness": {"passed": True, "reason": "Fail-Loud semantic gap notice."},
+            }
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            lf = _log_langfuse(
+                question=q_text,
+                tenant_id=payload.tenant_id,
+                status="SEMANTIC_GAP",
+                sql=None,
+                answer=gap_reason,
+                checks=checks,
+                dry_run_bytes=None,
+                latency_ms=elapsed,
+            )
+            return {
+                "status": "SEMANTIC_GAP",
+                "gap_status": "SEMANTIC_GAP",
+                "answer": gap_reason,
+                "sql": None,
+                "rows": [],
+                "dry_run_bytes": None,
+                "checks": checks,
+                "langfuse": lf,
+                "handoff_token": token,
+                "workbench_url": f"{base_url}/?handoff={token}",
+                "latency_ms": elapsed,
+            }
+
+        # SQLGlot AST Gate (7 certified tables + tenant_id isolation)
+        ast_ok, ast_msg, referenced_tables = validate_erp_bigquery_sql(str(sql), payload.tenant_id)
+        if not ast_ok:
+            raise HTTPException(status_code=400, detail=f"Blocked by BigQuery SQLGlot AST Gate (Fail-Loud): {ast_msg}")
+
+        # BigQuery Read-Only Execution (with mandatory dry_run=True cap)
+        try:
+            exec_res = app.state.bq_adapter.execute_readonly(str(sql), max_rows=50)
+        except WarehouseAdapterError as exc:
+            raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.message}") from exc
+
+        if exec_res.row_count == 0:
+            gap_msg = "BigQuery returned 0 rows for this filter combination. Refusing to fabricate 0 or placeholder figures."
+            handoff_data = {
+                "question": q_text,
+                "tenant_id": payload.tenant_id,
+                "page": payload.context.page,
+                "active_filters": payload.context.active_filters,
+                "gap_status": "EMPTY_RESULT",
+                "gap_reason": gap_msg,
+                "sql": str(sql),
+                "referenced_tables": referenced_tables,
+                "suggested_model_name": suggested_model,
+                "grain": grain,
+            }
+            token = encode_handoff_token(handoff_data, secret=app.state.handoff_secret)
+            return {
+                "status": "EMPTY_RESULT",
+                "gap_status": "EMPTY_RESULT",
+                "answer": gap_msg,
+                "sql": str(sql),
+                "rows": [],
+                "dry_run_bytes": exec_res.dry_run_bytes,
+                "checks": {
+                    "structured": {"passed": True, "reason": "Fail-Loud 0-row guardrail triggered."},
+                    "sql": {"passed": False, "reason": "BigQuery returned 0 rows."},
+                    "faithfulness": {"passed": True, "reason": "No fabricated zeros."},
+                },
+                "langfuse": {"trace_id": None, "trace_url": None},
+                "handoff_token": token,
+                "workbench_url": f"{base_url}/?handoff={token}",
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+            }
+
+        # Stage 2: Universal Metric Envelope Synthesis
+        s2_sys = (
+            "You are Yubon ERP's executive financial assistant. Respond in the same language as the user's question "
+            "(Traditional Chinese if asked in Chinese, otherwise English), concisely citing exact numbers from BigQuery rows.\n"
+            "Return ONLY valid JSON matching this Universal Metric Envelope:\n"
+            '{"primary_value": <number|string|null>, "unit": "<TWD|%|count|null>", '
+            '"metrics": [{"label": "<short label>", "value": <number|string>, "unit": "<TWD|%|count|null>"}], '
+            '"answer": "<concise 1-3 sentence answer>"}'
+        )
+        s2_user = json.dumps(
+            {
+                "question": q_text,
+                "active_filters": payload.context.active_filters,
+                "sql_rows": exec_res.rows[:20],
+            },
+            ensure_ascii=False,
+        )
+        try:
+            s2_res = llm.generate(s2_sys, s2_user, json_mode=True)
+            s2_parsed = _extract_json(s2_res.text)
+            answer_text = str(s2_parsed.get("answer") or "").strip()
+            struct_ok = bool(answer_text)
+            primary_value = _coerce_num(s2_parsed.get("primary_value"))
+            unit = str(s2_parsed.get("unit")).strip() if isinstance(s2_parsed.get("unit"), str) else None
+            metrics = [
+                {
+                    "label": str(m.get("label", "")).strip(),
+                    "value": _coerce_num(m.get("value")),
+                    "unit": str(m.get("unit")).strip() if isinstance(m.get("unit"), str) else None,
+                }
+                for m in (s2_parsed.get("metrics") or [])
+                if isinstance(m, dict) and m.get("label") is not None
+            ]
+        except Exception as exc:
+            struct_ok = False
+            answer_text = f"Structured synthesis parse error (Fail-Loud): {exc}"
+            primary_value, unit, metrics = None, None, []
+
+        l1 = {
+            "passed": struct_ok,
+            "reason": f"Valid Universal Metric Envelope (primary_value={primary_value})." if struct_ok else "Failed to parse JSON envelope.",
+        }
+        l2 = _evaluate_sql_grounding(exec_res.rows, primary_value, metrics)
+        l3 = _judge_faithfulness(
+            llm,
+            question=q_text,
+            rows=exec_res.rows,
+            primary_value=primary_value,
+            unit=unit,
+            metrics=metrics,
+            answer=answer_text,
+        )
+        checks = {"structured": l1, "sql": l2, "faithfulness": l3}
+        elapsed = int((time.perf_counter() - t0) * 1000)
+
+        lf = _log_langfuse(
+            question=q_text,
+            tenant_id=payload.tenant_id,
+            status="ANSWER",
+            sql=str(sql),
+            answer=answer_text,
+            checks=checks,
+            dry_run_bytes=exec_res.dry_run_bytes,
+            latency_ms=elapsed,
+        )
+
+        handoff_data = {
+            "question": q_text,
+            "tenant_id": payload.tenant_id,
+            "page": payload.context.page,
+            "active_filters": payload.context.active_filters,
+            "gap_status": "PROMOTE_CANDIDATE",
+            "gap_reason": "Validated BigQuery exploration ready for governed dbt Gold promotion.",
+            "sql": str(sql),
+            "referenced_tables": referenced_tables,
+            "dry_run_bytes": exec_res.dry_run_bytes,
+            "suggested_model_name": suggested_model,
+            "grain": grain,
+            "answer": answer_text,
+            "trace_url": lf.get("trace_url"),
+        }
+        token = encode_handoff_token(handoff_data, secret=app.state.handoff_secret)
+
+        return {
+            "status": "ANSWER",
+            "gap_status": "PROMOTE_CANDIDATE",
+            "answer": answer_text,
+            "primary_value": primary_value,
+            "unit": unit,
+            "metrics": metrics,
+            "sql": str(sql),
+            "referenced_tables": referenced_tables,
+            "rows": exec_res.rows[:20],
+            "row_count": exec_res.row_count,
+            "dry_run_bytes": exec_res.dry_run_bytes,
+            "ast_summary": ast_msg,
+            "checks": checks,
+            "langfuse": lf,
+            "handoff_token": token,
+            "workbench_url": f"{base_url}/?handoff={token}",
+            "latency_ms": elapsed,
+        }
+
+    @app.post("/api/handoff/decode")
+    def decode_handoff(req: DecodeHandoffRequest) -> dict[str, Any]:
+        try:
+            data = decode_handoff_token(req.token, secret=app.state.handoff_secret)
+            return {"valid": True, "handoff": data}
+        except HandoffTokenError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/workbench/propose-bundle")
+    def propose_workbench_bundle(req: ProposeBundleRequest) -> dict[str, Any]:
+        ok, msg, refs = validate_erp_bigquery_sql(req.sql, req.tenant_id)
+        if not ok:
+            raise HTTPException(status_code=400, detail=f"Cannot propose bundle — AST Gate failed: {msg}")
+
+        sources = [DataSourceRef(relation=r.split(".")[-1], catalog_ref=r) for r in refs]
+        qspec = QuerySpec(
+            question=req.question,
+            dialect="bigquery",
+            data_sources=sources,
+            raw_sql_override=req.sql,
+            tenant_id=req.tenant_id,
+        )
+        bundle = build_dbt_and_lightdash_bundle(
+            query_spec=qspec,
+            model_name=req.model_name,
+            grain=req.grain,
+            business_owner=req.business_owner,
+            schema_name="erp_gold",
+        )
+        files = {
+            f"dataops/dbt_bigquery/models/gold/{bundle.bi_asset_manifest.model_name}.sql": bundle.dbt_sql,
+            f"dataops/dbt_bigquery/models/gold/{bundle.bi_asset_manifest.model_name}.yml": bundle.schema_yaml,
+            f"dataops/lightdash/{bundle.bi_asset_manifest.model_name}_explore.yml": bundle.lightdash_yaml,
+        }
+        pr = orchestrate_draft_pr(
+            model_name=bundle.bi_asset_manifest.model_name,
+            question=req.question,
+            files=files,
+            validation_summary=f"BigQuery SQLGlot AST passed ({msg}); enforced schema.yml contract generated.",
+        )
+        return {
+            "spec_id": qspec.spec_id,
+            "spec_hash": qspec.compute_spec_hash(),
+            "model_name": bundle.bi_asset_manifest.model_name,
+            "ast_summary": msg,
+            "dbt_sql": bundle.dbt_sql,
+            "schema_yaml": bundle.schema_yaml,
+            "lightdash_yaml": bundle.lightdash_yaml,
+            "draft_pr": pr.model_dump(),
+        }
+
+    return app
+
+
+app = create_erp_copilot_app()

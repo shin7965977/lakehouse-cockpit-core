@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Yubon ERP — AI Governance Workbench (Stage 4)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Fira+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { background: #f8fafc; color: #0f172a; font-family: 'Fira Sans', -apple-system, sans-serif; font-variant-numeric: tabular-nums; }
+    code, pre, textarea.font-mono, input.font-mono { font-family: 'Fira Code', ui-monospace, monospace; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+  <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
+    <div class="max-w-[1360px] mx-auto px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-lg bg-[#1e3a8a] text-white flex items-center justify-center shadow-sm font-bold text-sm">AE</div>
+        <div>
+          <h1 class="text-sm font-bold tracking-tight text-slate-900">Yubon ERP — AI Governance Workbench</h1>
+          <p class="text-xs text-slate-500">BigQuery Gold Control Plane &middot; SQLGlot AST Gate &middot; Stateless HMAC Handoff &middot; Draft PR Orchestrator</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 text-xs font-mono">
+        <span class="px-2.5 py-1 rounded-full bg-blue-50 text-[#1e3a8a] border border-blue-200 font-semibold">BigQuery Read-Only (asia-southeast1)</span>
+        <a href="https://yubon-erp-evidence-bi.vercel.app" target="_blank" rel="noopener noreferrer" class="px-3 py-1 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 font-sans font-semibold">
+          Open Evidence.dev BI &nearr;
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-[1360px] w-full mx-auto px-5 py-6 flex-1 space-y-5">
+    <!-- Fail-Loud Error Banner -->
+    <div id="error-banner" class="hidden p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-medium"></div>
+
+    <!-- Incoming Handoff Banner -->
+    <div id="handoff-banner" class="hidden p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <strong>Verified Evidence.dev Handoff Loaded (HMAC-SHA256 OK):</strong>
+        <span id="handoff-meta" class="ml-1 font-mono"></span>
+      </div>
+      <a id="handoff-langfuse" href="#" target="_blank" rel="noopener noreferrer" class="hidden underline font-semibold text-[#1e3a8a]">Inspect Langfuse Trace &nearr;</a>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <!-- Left: QuerySpec & SQL Editor -->
+      <section class="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div>
+            <h2 class="text-sm font-bold text-slate-900">1. Business Request &amp; Candidate SQL</h2>
+            <p class="text-[11px] text-slate-500">Pre-filled from Evidence.dev Copilot or entered by Analytics Engineer</p>
+          </div>
+          <span id="gap-badge" class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-slate-100 text-slate-600 border border-slate-200">MANUAL</span>
+        </div>
+
+        <div class="space-y-3">
+          <div>
+            <label for="wb-question" class="block text-xs font-semibold text-slate-700 mb-1">Business Question</label>
+            <input id="wb-question" type="text" placeholder="e.g., 11 月各部門的淨利與費用結構為何？" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-[#1e3a8a]" />
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="wb-model" class="block text-xs font-semibold text-slate-700 mb-1">Proposed dbt Model Name</label>
+              <input id="wb-model" type="text" value="mart_erp_dept_profitability" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
+            </div>
+            <div>
+              <label for="wb-grain" class="block text-xs font-semibold text-slate-700 mb-1">Primary Grain (comma-sep)</label>
+              <input id="wb-grain" type="text" value="tenant_id, department_name" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="wb-tenant" class="block text-xs font-semibold text-slate-700 mb-1">Tenant ID (AST Enforced)</label>
+              <input id="wb-tenant" type="number" min="1" value="1" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
+            </div>
+            <div>
+              <label for="wb-owner" class="block text-xs font-semibold text-slate-700 mb-1">Business Owner</label>
+              <input id="wb-owner" type="text" value="finance-analytics@yubon.erp" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
+            </div>
+          </div>
+
+          <div>
+            <label for="wb-sql" class="block text-xs font-semibold text-slate-700 mb-1">Candidate BigQuery Standard SQL (Read-Only)</label>
+            <textarea id="wb-sql" rows="7" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono bg-slate-50 focus:bg-white focus:outline-none focus:border-[#1e3a8a]" placeholder="SELECT department_name, SUM(signed_pl_amount) AS net_profit&#10;FROM `yubon-erp.erp_gold.mart_executive_monthly_pl`&#10;WHERE tenant_id = 1&#10;GROUP BY 1"></textarea>
+          </div>
+
+          <button id="propose-btn" type="button" class="w-full py-2.5 px-4 rounded-lg bg-[#1e3a8a] text-white text-sm font-semibold hover:bg-blue-900 transition cursor-pointer disabled:opacity-50">
+            Generate dbt Gold Model + Data Contract + Draft PR Bundle
+          </button>
+        </div>
+      </section>
+
+      <!-- Right: Governed Bundle & Draft PR Output -->
+      <section class="lg:col-span-7 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div>
+            <h2 class="text-sm font-bold text-slate-900">2. Governed Analytics Asset Proposal (Human Review Required)</h2>
+            <p class="text-[11px] text-slate-500">AI drafts artifacts only &mdash; humans own canonical metric sign-off and PR merge</p>
+          </div>
+          <span id="spec-hash-badge" class="hidden px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200"></span>
+        </div>
+
+        <div id="empty-proposal" class="text-xs text-slate-400 italic py-10 text-center">
+          No bundle generated yet. Click <strong>Generate dbt Gold Model + Data Contract + Draft PR Bundle</strong> to validate via SQLGlot AST and synthesize auditable files.
+        </div>
+
+        <div id="proposal-output" class="hidden space-y-4">
+          <div id="ast-pass-box" class="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-mono"></div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-600">dbt Gold Model (.sql)</span>
+              <button type="button" data-copy="out-dbt-sql" class="copy-btn text-[11px] font-semibold text-[#1e3a8a] hover:underline cursor-pointer">Copy SQL</button>
+            </div>
+            <pre id="out-dbt-sql" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto max-h-56"></pre>
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-600">Enforced dbt Data Contract (schema.yml)</span>
+              <button type="button" data-copy="out-schema-yaml" class="copy-btn text-[11px] font-semibold text-[#1e3a8a] hover:underline cursor-pointer">Copy YAML</button>
+            </div>
+            <pre id="out-schema-yaml" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto max-h-56"></pre>
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-600">Draft PR Bundle (Requires Human Approval)</span>
+              <span id="out-pr-branch" class="text-[11px] font-mono text-slate-500"></span>
+            </div>
+            <pre id="out-pr-body" class="p-3 rounded-lg bg-slate-50 border border-slate-200 text-slate-800 text-xs overflow-x-auto whitespace-pre-wrap"></pre>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="border-t border-slate-200 bg-white py-3 px-5 text-center text-xs text-slate-500">
+    Yubon ERP Stage 4 Control Plane &middot; BigQuery Read-Only Service Account &middot; Zero Auto-Merge Policy
+  </footer>
+
+  <script>
+    function showError(msg) {
+      const el = document.getElementById('error-banner');
+      el.textContent = `Fail-Loud Error: ${msg}`;
+      el.classList.remove('hidden');
+    }
+
+    function clearError() {
+      document.getElementById('error-banner').classList.add('hidden');
+    }
+
+    async function loadHandoffIfPresent() {
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get('handoff');
+      if (!token) return;
+      try {
+        const res = await fetch('/api/handoff/decode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        const hf = data.handoff;
+        document.getElementById('wb-question').value = hf.question || '';
+        if (hf.sql) document.getElementById('wb-sql').value = hf.sql;
+        if (hf.suggested_model_name) document.getElementById('wb-model').value = hf.suggested_model_name;
+        if (Array.isArray(hf.grain) && hf.grain.length) document.getElementById('wb-grain').value = hf.grain.join(', ');
+        if (hf.tenant_id) document.getElementById('wb-tenant').value = hf.tenant_id;
+
+        const badge = document.getElementById('gap-badge');
+        badge.textContent = hf.gap_status || 'HANDOFF';
+        badge.className = hf.gap_status === 'SEMANTIC_GAP'
+          ? 'px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-300'
+          : 'px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-emerald-100 text-emerald-800 border border-emerald-200';
+
+        const metaParts = [`Page: ${hf.page || 'BI'}`, `Tenant: ${hf.tenant_id || 1}`];
+        if (hf.dry_run_bytes != null) metaParts.push(`Dry-Run: ${Number(hf.dry_run_bytes).toLocaleString()} bytes`);
+        document.getElementById('handoff-meta').textContent = metaParts.join(' · ');
+        document.getElementById('handoff-banner').classList.remove('hidden');
+
+        if (hf.trace_url) {
+          const lfLink = document.getElementById('handoff-langfuse');
+          lfLink.href = hf.trace_url;
+          lfLink.classList.remove('hidden');
+        }
+      } catch (err) {
+        showError(`Invalid or expired handoff token — ${err.message}`);
+      }
+    }
+
+    async function proposeBundle() {
+      clearError();
+      const btn = document.getElementById('propose-btn');
+      btn.disabled = true;
+      btn.textContent = 'Validating AST & Synthesizing Bundle...';
+      try {
+        const grain = document.getElementById('wb-grain').value.split(',').map(s => s.trim()).filter(Boolean);
+        const res = await fetch('/api/workbench/propose-bundle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            question: document.getElementById('wb-question').value.trim(),
+            sql: document.getElementById('wb-sql').value.trim(),
+            model_name: document.getElementById('wb-model').value.trim() || 'mart_erp_custom',
+            grain: grain.length ? grain : ['tenant_id'],
+            tenant_id: Number(document.getElementById('wb-tenant').value || 1),
+            business_owner: document.getElementById('wb-owner').value.trim() || 'finance-analytics@yubon.erp',
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+
+        document.getElementById('empty-proposal').classList.add('hidden');
+        document.getElementById('proposal-output').classList.remove('hidden');
+        const hashBadge = document.getElementById('spec-hash-badge');
+        hashBadge.textContent = `spec_hash: ${String(data.spec_hash).slice(0, 12)}`;
+        hashBadge.classList.remove('hidden');
+
+        document.getElementById('ast-pass-box').textContent = `✓ ${data.ast_summary}`;
+        document.getElementById('out-dbt-sql').textContent = data.dbt_sql;
+        document.getElementById('out-schema-yaml').textContent = data.schema_yaml;
+        document.getElementById('out-pr-branch').textContent = `Branch: ${data.draft_pr.branch_name} (${data.draft_pr.pr_mode})`;
+        document.getElementById('out-pr-body').textContent = `${data.draft_pr.title}\n\n${data.draft_pr.body_markdown}`;
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Generate dbt Gold Model + Data Contract + Draft PR Bundle';
+      }
+    }
+
+    document.getElementById('propose-btn').addEventListener('click', proposeBundle);
+    document.querySelectorAll('.copy-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        const target = document.getElementById(b.dataset.copy);
+        if (target && navigator.clipboard) {
+          navigator.clipboard.writeText(target.textContent || '');
+          const old = b.textContent;
+          b.textContent = 'Copied!';
+          setTimeout(() => { b.textContent = old; }, 1200);
+        }
+      });
+    });
+
+    loadHandoffIfPresent();
+  </script>
+</body>
+</html>
