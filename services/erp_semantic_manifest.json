@@ -1,0 +1,46 @@
+{
+  "manifest_version": "4.2.0",
+  "project_id": "yubon-erp",
+  "location": "asia-southeast1",
+  "table_owners": {
+    "erp_gold.mart_executive_monthly_pl": "finance-analytics@yubon.erp",
+    "erp_gold.mart_sales_customer_performance": "sales-ops@yubon.erp",
+    "erp_gold.mart_procurement_supplier_spend": "procurement-ops@yubon.erp",
+    "erp_gold.fct_invoices": "finance-ar@yubon.erp",
+    "erp_gold.mart_customer_rfm": "crm-analytics@yubon.erp",
+    "erp_gold.mart_data_freshness": "data-platform@yubon.erp",
+    "erp_elementary.elementary_test_results": "data-platform@yubon.erp"
+  },
+  "certified_metrics": {
+    "net_profit_twd": {
+      "table": "erp_gold.mart_executive_monthly_pl",
+      "formula": "SUM(signed_pl_amount) WHERE tenant_id = <tenant_id>",
+      "description": "Net P&L profit/loss in TWD across selected months, departments, and projects.",
+      "owner": "finance-analytics@yubon.erp"
+    },
+    "net_sales_amount": {
+      "table": "erp_gold.mart_sales_customer_performance",
+      "formula": "SUM(net_sales_amount) WHERE tenant_id = <tenant_id> AND is_completed = TRUE",
+      "description": "Completed net sales revenue after credit memos.",
+      "owner": "sales-ops@yubon.erp"
+    },
+    "procurement_po_spend_twd": {
+      "table": "erp_gold.mart_procurement_supplier_spend",
+      "formula": "SUM(po_amount_twd) WHERE tenant_id = <tenant_id>",
+      "description": "Total supplier purchase order spend in TWD.",
+      "owner": "procurement-ops@yubon.erp"
+    },
+    "outstanding_ar_amount": {
+      "table": "erp_gold.fct_invoices",
+      "formula": "SUM(outstanding_amount) WHERE tenant_id = <tenant_id>",
+      "description": "Total unpaid/outstanding accounts receivable invoice balance.",
+      "owner": "finance-ar@yubon.erp"
+    },
+    "customer_rfm_segments": {
+      "table": "erp_gold.mart_customer_rfm",
+      "formula": "COUNT(DISTINCT customer_id), SUM(monetary_net_sales) GROUP BY rfm_segment WHERE tenant_id = <tenant_id>",
+      "description": "Customer distribution and net revenue by RFM segment.",
+      "owner": "crm-analytics@yubon.erp"
+    }
+  }
+}

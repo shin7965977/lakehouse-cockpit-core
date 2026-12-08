@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Yubon ERP — AI Governance Workbench (Stage 4)</title>
+  <title>Yubon ERP — AI Governance Workbench (Stage 4 v2)</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Fira+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -20,11 +20,12 @@
         <div class="w-9 h-9 rounded-lg bg-[#1e3a8a] text-white flex items-center justify-center shadow-sm font-bold text-sm">AE</div>
         <div>
           <h1 class="text-sm font-bold tracking-tight text-slate-900">Yubon ERP — AI Governance Workbench</h1>
-          <p class="text-xs text-slate-500">BigQuery Gold Control Plane &middot; SQLGlot AST Gate &middot; Stateless HMAC Handoff &middot; Draft PR Orchestrator</p>
+          <p class="text-xs text-slate-500">3-Way Asset Triage &middot; BI-Agnostic Semantic Output &middot; Signed ERP SSO &middot; Read-Only BigQuery</p>
         </div>
       </div>
       <div class="flex items-center gap-2 text-xs font-mono">
-        <span class="px-2.5 py-1 rounded-full bg-blue-50 text-[#1e3a8a] border border-blue-200 font-semibold">BigQuery Read-Only (asia-southeast1)</span>
+        <span id="tenant-lock-badge" class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 border border-slate-300 font-semibold">Tenant #1 &middot; Locked</span>
+        <span class="px-2.5 py-1 rounded-full bg-blue-50 text-[#1e3a8a] border border-blue-200 font-semibold">BigQuery Read-Only</span>
         <a href="https://yubon-erp-evidence-bi.vercel.app" target="_blank" rel="noopener noreferrer" class="px-3 py-1 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-100 font-sans font-semibold">
           Open Evidence.dev BI &nearr;
         </a>
@@ -46,51 +47,66 @@
     </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-      <!-- Left: QuerySpec & SQL Editor -->
+      <!-- Left: QuerySpec, Locked Identity & Target BI -->
       <section class="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
         <div class="flex items-center justify-between border-b border-slate-100 pb-3">
           <div>
             <h2 class="text-sm font-bold text-slate-900">1. Business Request &amp; Candidate SQL</h2>
-            <p class="text-[11px] text-slate-500">Pre-filled from Evidence.dev Copilot or entered by Analytics Engineer</p>
+            <p class="text-[11px] text-slate-500">Auto-triages Metric-Only vs. Extend Existing Model vs. New Gold Mart</p>
           </div>
           <span id="gap-badge" class="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-slate-100 text-slate-600 border border-slate-200">MANUAL</span>
         </div>
 
         <div class="space-y-3">
+          <!-- Identity Row: SSO Locked OR Demo Mode Selector -->
+          <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-[10px] font-bold uppercase tracking-wider text-slate-500">Requester Identity (Auto-Links Department)</div>
+              <div id="sso-identity-label" class="hidden text-xs font-mono font-semibold text-emerald-800 mt-0.5"></div>
+            </div>
+            <div id="demo-user-wrap" class="flex items-center gap-2">
+              <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-mono font-bold">DEMO MODE</span>
+              <select id="wb-demo-user" class="px-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-800 focus:outline-none focus:border-[#1e3a8a]">
+                <option value="u_fin_01">u_fin_01 &middot; Finance</option>
+                <option value="u_sales_01">u_sales_01 &middot; Sales</option>
+                <option value="u_ops_01">u_ops_01 &middot; Operations</option>
+              </select>
+            </div>
+          </div>
+
           <div>
             <label for="wb-question" class="block text-xs font-semibold text-slate-700 mb-1">Business Question</label>
-            <input id="wb-question" type="text" placeholder="e.g., 11 月各部門的淨利與費用結構為何？" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-[#1e3a8a]" />
+            <input id="wb-question" type="text" placeholder="e.g., 各客戶城市的退貨折讓率最高是哪些？" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-[#1e3a8a]" />
           </div>
 
           <div class="grid grid-cols-2 gap-3">
             <div>
-              <label for="wb-model" class="block text-xs font-semibold text-slate-700 mb-1">Proposed dbt Model Name</label>
-              <input id="wb-model" type="text" value="mart_erp_dept_profitability" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
+              <label for="wb-model" class="block text-xs font-semibold text-slate-700 mb-1">Proposed Model / Metric Name</label>
+              <input id="wb-model" type="text" value="mart_city_credit_memo_rate" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
             </div>
             <div>
-              <label for="wb-grain" class="block text-xs font-semibold text-slate-700 mb-1">Primary Grain (comma-sep)</label>
-              <input id="wb-grain" type="text" value="tenant_id, department_name" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
+              <label for="wb-bi-target" class="block text-xs font-semibold text-slate-700 mb-1">Target BI System</label>
+              <select id="wb-bi-target" class="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-mono focus:outline-none focus:border-[#1e3a8a]">
+                <option value="evidence_dev">Evidence.dev (.sql source)</option>
+                <option value="lightdash">Lightdash (.yml)</option>
+                <option value="looker">Looker (.view.lkml)</option>
+                <option value="power_bi">Power BI (.tmdl)</option>
+              </select>
             </div>
           </div>
 
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label for="wb-tenant" class="block text-xs font-semibold text-slate-700 mb-1">Tenant ID (AST Enforced)</label>
-              <input id="wb-tenant" type="number" min="1" value="1" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
-            </div>
-            <div>
-              <label for="wb-owner" class="block text-xs font-semibold text-slate-700 mb-1">Business Owner</label>
-              <input id="wb-owner" type="text" value="finance-analytics@yubon.erp" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
-            </div>
+          <div>
+            <label for="wb-grain" class="block text-xs font-semibold text-slate-700 mb-1">Primary Grain (comma-separated, used for Extend vs. New triage)</label>
+            <input id="wb-grain" type="text" value="tenant_id, customer_city" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono focus:outline-none focus:border-[#1e3a8a]" />
           </div>
 
           <div>
             <label for="wb-sql" class="block text-xs font-semibold text-slate-700 mb-1">Candidate BigQuery Standard SQL (Read-Only)</label>
-            <textarea id="wb-sql" rows="7" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono bg-slate-50 focus:bg-white focus:outline-none focus:border-[#1e3a8a]" placeholder="SELECT department_name, SUM(signed_pl_amount) AS net_profit&#10;FROM `yubon-erp.erp_gold.mart_executive_monthly_pl`&#10;WHERE tenant_id = 1&#10;GROUP BY 1"></textarea>
+            <textarea id="wb-sql" rows="7" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono bg-slate-50 focus:bg-white focus:outline-none focus:border-[#1e3a8a]" placeholder="SELECT customer_city, ROUND(SAFE_DIVIDE(SUM(credit_memo_amount), SUM(gross_sales_amount))*100, 2) AS credit_memo_rate_pct&#10;FROM `yubon-erp.erp_gold.mart_sales_customer_performance`&#10;WHERE tenant_id = 1&#10;GROUP BY 1"></textarea>
           </div>
 
           <button id="propose-btn" type="button" class="w-full py-2.5 px-4 rounded-lg bg-[#1e3a8a] text-white text-sm font-semibold hover:bg-blue-900 transition cursor-pointer disabled:opacity-50">
-            Generate dbt Gold Model + Data Contract + Draft PR Bundle
+            Run 3-Way Triage &amp; Generate Governed Draft PR Bundle
           </button>
         </div>
       </section>
@@ -99,33 +115,59 @@
       <section class="lg:col-span-7 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
         <div class="flex items-center justify-between border-b border-slate-100 pb-3">
           <div>
-            <h2 class="text-sm font-bold text-slate-900">2. Governed Analytics Asset Proposal (Human Review Required)</h2>
-            <p class="text-[11px] text-slate-500">AI drafts artifacts only &mdash; humans own canonical metric sign-off and PR merge</p>
+            <h2 class="text-sm font-bold text-slate-900">2. Governed Asset Proposal (Human Review Required)</h2>
+            <p class="text-[11px] text-slate-500">AI drafts artifacts only &mdash; humans own canonical definitions and PR merges</p>
           </div>
           <span id="spec-hash-badge" class="hidden px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200"></span>
         </div>
 
         <div id="empty-proposal" class="text-xs text-slate-400 italic py-10 text-center">
-          No bundle generated yet. Click <strong>Generate dbt Gold Model + Data Contract + Draft PR Bundle</strong> to validate via SQLGlot AST and synthesize auditable files.
+          No bundle generated yet. Click <strong>Run 3-Way Triage &amp; Generate Governed Draft PR Bundle</strong> to evaluate Extend vs. New Model and synthesize auditable files.
         </div>
 
         <div id="proposal-output" class="hidden space-y-4">
-          <div id="ast-pass-box" class="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-mono"></div>
+          <!-- 3-Way Triage Decision Card -->
+          <div id="triage-box" class="p-3.5 rounded-lg bg-indigo-50/70 border border-indigo-200 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span id="triage-action-badge" class="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-[#1e3a8a] text-white"></span>
+              <span id="triage-owner-meta" class="text-[11px] font-mono text-indigo-900"></span>
+            </div>
+            <div id="triage-rationale" class="text-xs text-slate-800 leading-relaxed"></div>
+          </div>
+
+          <div id="ast-pass-box" class="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-mono"></div>
 
           <div>
             <div class="flex items-center justify-between mb-1">
-              <span class="text-xs font-bold uppercase tracking-wider text-slate-600">dbt Gold Model (.sql)</span>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-600">dbt Model Output (.sql)</span>
               <button type="button" data-copy="out-dbt-sql" class="copy-btn text-[11px] font-semibold text-[#1e3a8a] hover:underline cursor-pointer">Copy SQL</button>
             </div>
-            <pre id="out-dbt-sql" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto max-h-56"></pre>
+            <pre id="out-dbt-sql" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto max-h-48"></pre>
           </div>
 
           <div>
             <div class="flex items-center justify-between mb-1">
-              <span class="text-xs font-bold uppercase tracking-wider text-slate-600">Enforced dbt Data Contract (schema.yml)</span>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-600">Enforced Data Contract (schema.yml)</span>
               <button type="button" data-copy="out-schema-yaml" class="copy-btn text-[11px] font-semibold text-[#1e3a8a] hover:underline cursor-pointer">Copy YAML</button>
             </div>
-            <pre id="out-schema-yaml" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto max-h-56"></pre>
+            <pre id="out-schema-yaml" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto max-h-48"></pre>
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span id="out-bi-label" class="text-xs font-bold uppercase tracking-wider text-slate-600">BI Semantic Output</span>
+              <button type="button" data-copy="out-bi-content" class="copy-btn text-[11px] font-semibold text-[#1e3a8a] hover:underline cursor-pointer">Copy BI File</button>
+            </div>
+            <div id="out-bi-path" class="text-[11px] font-mono text-slate-500 mb-1"></div>
+            <pre id="out-bi-content" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto max-h-48"></pre>
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-600">Semantic Layer Manifest Patch (erp_semantic_manifest.json)</span>
+              <button type="button" data-copy="out-manifest-patch" class="copy-btn text-[11px] font-semibold text-[#1e3a8a] hover:underline cursor-pointer">Copy JSON</button>
+            </div>
+            <pre id="out-manifest-patch" class="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs overflow-x-auto max-h-48"></pre>
           </div>
 
           <div>
@@ -141,10 +183,13 @@
   </main>
 
   <footer class="border-t border-slate-200 bg-white py-3 px-5 text-center text-xs text-slate-500">
-    Yubon ERP Stage 4 Control Plane &middot; BigQuery Read-Only Service Account &middot; Zero Auto-Merge Policy
+    Yubon ERP Stage 4 v2 Control Plane &middot; BigQuery Read-Only &middot; Zero Auto-Merge Policy
   </footer>
 
   <script>
+    let lockedTenantId = 1;
+    let activeErpToken = new URLSearchParams(window.location.search).get('erp_token') || null;
+
     function showError(msg) {
       const el = document.getElementById('error-banner');
       el.textContent = `Fail-Loud Error: ${msg}`;
@@ -153,6 +198,23 @@
 
     function clearError() {
       document.getElementById('error-banner').classList.add('hidden');
+    }
+
+    function applyIdentityUI(ident) {
+      if (!ident) return;
+      if (ident.tenant_id) {
+        lockedTenantId = Number(ident.tenant_id);
+        document.getElementById('tenant-lock-badge').textContent = `Tenant #${lockedTenantId} · Locked`;
+      }
+      if (ident.auth_mode === 'erp_sso_token') {
+        const lbl = document.getElementById('sso-identity-label');
+        lbl.textContent = `ERP SSO Verified: ${ident.user_id} · ${ident.department} (${ident.role || 'member'})`;
+        lbl.classList.remove('hidden');
+        document.getElementById('demo-user-wrap').classList.add('hidden');
+      } else if (ident.user_id) {
+        const sel = document.getElementById('wb-demo-user');
+        if ([...sel.options].some(o => o.value === ident.user_id)) sel.value = ident.user_id;
+      }
     }
 
     async function loadHandoffIfPresent() {
@@ -172,7 +234,9 @@
         if (hf.sql) document.getElementById('wb-sql').value = hf.sql;
         if (hf.suggested_model_name) document.getElementById('wb-model').value = hf.suggested_model_name;
         if (Array.isArray(hf.grain) && hf.grain.length) document.getElementById('wb-grain').value = hf.grain.join(', ');
-        if (hf.tenant_id) document.getElementById('wb-tenant').value = hf.tenant_id;
+        if (hf.bi_target) document.getElementById('wb-bi-target').value = hf.bi_target;
+        if (hf.identity) applyIdentityUI(hf.identity);
+        else if (hf.tenant_id) applyIdentityUI({ tenant_id: hf.tenant_id });
 
         const badge = document.getElementById('gap-badge');
         badge.textContent = hf.gap_status || 'HANDOFF';
@@ -182,7 +246,7 @@
             ? 'px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-300'
             : 'px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-emerald-100 text-emerald-800 border border-emerald-200';
 
-        const metaParts = [`Page: ${hf.page || 'BI'}`, `Tenant: ${hf.tenant_id || 1}`];
+        const metaParts = [`Page: ${hf.page || 'BI'}`, `Tenant: #${lockedTenantId}`, `BI: ${hf.bi_target || 'evidence_dev'}`];
         if (hf.dry_run_bytes != null) metaParts.push(`Dry-Run: ${Number(hf.dry_run_bytes).toLocaleString()} bytes`);
         document.getElementById('handoff-meta').textContent = metaParts.join(' · ');
         document.getElementById('handoff-banner').classList.remove('hidden');
@@ -201,7 +265,7 @@
       clearError();
       const btn = document.getElementById('propose-btn');
       btn.disabled = true;
-      btn.textContent = 'Validating AST & Synthesizing Bundle...';
+      btn.textContent = 'Running 3-Way Triage & Synthesizing Bundle...';
       try {
         const grain = document.getElementById('wb-grain').value.split(',').map(s => s.trim()).filter(Boolean);
         const res = await fetch('/api/workbench/propose-bundle', {
@@ -212,29 +276,45 @@
             sql: document.getElementById('wb-sql').value.trim(),
             model_name: document.getElementById('wb-model').value.trim() || 'mart_erp_custom',
             grain: grain.length ? grain : ['tenant_id'],
-            tenant_id: Number(document.getElementById('wb-tenant').value || 1),
-            business_owner: document.getElementById('wb-owner').value.trim() || 'finance-analytics@yubon.erp',
+            tenant_id: lockedTenantId,
+            erp_token: activeErpToken,
+            demo_user_id: document.getElementById('wb-demo-user').value,
+            bi_target: document.getElementById('wb-bi-target').value,
           }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
 
+        if (data.identity) applyIdentityUI(data.identity);
         document.getElementById('empty-proposal').classList.add('hidden');
         document.getElementById('proposal-output').classList.remove('hidden');
         const hashBadge = document.getElementById('spec-hash-badge');
         hashBadge.textContent = `spec_hash: ${String(data.spec_hash).slice(0, 12)}`;
         hashBadge.classList.remove('hidden');
 
+        const tr = data.triage || {};
+        document.getElementById('triage-action-badge').textContent = tr.action || 'NEW_GOLD_MODEL';
+        document.getElementById('triage-owner-meta').textContent =
+          `Owner: ${tr.model_owner} · Requester: ${tr.requested_by_user} (${tr.requested_by_dept})`;
+        document.getElementById('triage-rationale').textContent = tr.rationale || '';
+
         document.getElementById('ast-pass-box').textContent = `✓ ${data.ast_summary}`;
         document.getElementById('out-dbt-sql').textContent = data.dbt_sql;
         document.getElementById('out-schema-yaml').textContent = data.schema_yaml;
+
+        const bi = data.bi_artifact || {};
+        document.getElementById('out-bi-label').textContent = `BI-Agnostic Output — ${bi.label || bi.bi_target}`;
+        document.getElementById('out-bi-path').textContent = bi.file_path || '';
+        document.getElementById('out-bi-content').textContent = bi.content || '';
+
+        document.getElementById('out-manifest-patch').textContent = JSON.stringify(data.manifest_patch, null, 2);
         document.getElementById('out-pr-branch').textContent = `Branch: ${data.draft_pr.branch_name} (${data.draft_pr.pr_mode})`;
         document.getElementById('out-pr-body').textContent = `${data.draft_pr.title}\n\n${data.draft_pr.body_markdown}`;
       } catch (err) {
         showError(err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Generate dbt Gold Model + Data Contract + Draft PR Bundle';
+        btn.textContent = 'Run 3-Way Triage & Generate Governed Draft PR Bundle';
       }
     }
 

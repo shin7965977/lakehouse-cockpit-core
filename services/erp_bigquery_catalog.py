@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import sqlglot
@@ -9,6 +11,7 @@ from sqlglot import exp
 
 DEFAULT_BQ_PROJECT = "yubon-erp"
 DEFAULT_BQ_LOCATION = "asia-southeast1"
+ERP_SEMANTIC_MANIFEST_PATH = Path(__file__).resolve().parent / "erp_semantic_manifest.json"
 
 # 5 tenant-scoped business marts (MUST enforce tenant_id = <requested_tenant_id>)
 TENANT_SCOPED_GOLD_TABLES: dict[str, dict[str, Any]] = {
@@ -166,33 +169,16 @@ CERTIFIED_ERP_TABLES: dict[str, dict[str, Any]] = {
     **PLATFORM_METADATA_TABLES,
 }
 
-CERTIFIED_ERP_METRICS: dict[str, dict[str, str]] = {
-    "net_profit_twd": {
-        "table": "erp_gold.mart_executive_monthly_pl",
-        "formula": "SUM(signed_pl_amount) WHERE tenant_id = <tenant_id>",
-        "description": "Net P&L profit/loss in TWD across selected months, departments, and projects.",
-    },
-    "net_sales_amount": {
-        "table": "erp_gold.mart_sales_customer_performance",
-        "formula": "SUM(net_sales_amount) WHERE tenant_id = <tenant_id> AND is_completed = TRUE",
-        "description": "Completed net sales revenue after credit memos.",
-    },
-    "procurement_po_spend_twd": {
-        "table": "erp_gold.mart_procurement_supplier_spend",
-        "formula": "SUM(po_amount_twd) WHERE tenant_id = <tenant_id>",
-        "description": "Total supplier purchase order spend in TWD.",
-    },
-    "outstanding_ar_amount": {
-        "table": "erp_gold.fct_invoices",
-        "formula": "SUM(outstanding_amount) WHERE tenant_id = <tenant_id>",
-        "description": "Total unpaid/outstanding accounts receivable invoice balance.",
-    },
-    "customer_rfm_segments": {
-        "table": "erp_gold.mart_customer_rfm",
-        "formula": "COUNT(DISTINCT customer_id), SUM(monetary_net_sales) GROUP BY rfm_segment WHERE tenant_id = <tenant_id>",
-        "description": "Customer distribution and net revenue by RFM segment.",
-    },
-}
+def _load_certified_erp_metrics() -> dict[str, dict[str, str]]:
+    if ERP_SEMANTIC_MANIFEST_PATH.exists():
+        doc = json.loads(ERP_SEMANTIC_MANIFEST_PATH.read_text(encoding="utf-8"))
+        metrics = doc.get("certified_metrics")
+        if isinstance(metrics, dict) and metrics:
+            return metrics
+    return {}
+
+
+CERTIFIED_ERP_METRICS: dict[str, dict[str, str]] = _load_certified_erp_metrics()
 
 _FORBIDDEN_AST_TYPES = (
     exp.Insert,

@@ -24,6 +24,15 @@ from services.erp_bigquery_catalog import (
     build_erp_semantic_manifest,
     validate_erp_bigquery_sql,
 )
+from services.erp_governance_v2 import (
+    BITarget,
+    DEMO_ERP_USERS,
+    ERPAuthError,
+    build_manifest_metric_patch,
+    render_bi_semantic_artifact,
+    resolve_erp_identity,
+    triage_erp_asset_proposal,
+)
 from services.erp_handoff import HandoffTokenError, decode_handoff_token, encode_handoff_token
 from services.query_spec import DataSourceRef, QuerySpec
 from services.release_orchestrator import orchestrate_draft_pr
@@ -196,6 +205,9 @@ class AskRequest(BaseModel):
     tenant_id: int = Field(default=1, ge=1)
     context: AskContext = Field(default_factory=AskContext)
     history: list[HistoryTurn] = Field(default_factory=list)
+    erp_token: str | None = Field(default=None, description="Signed ERP SSO identity token (locks tenant_id, user_id, department)")
+    demo_user_id: str | None = Field(default=None, description="Optional Demo Mode user ID when erp_token is absent")
+    bi_target: BITarget = Field(default="evidence_dev")
 
 
 class DecodeHandoffRequest(BaseModel):
@@ -207,8 +219,10 @@ class ProposeBundleRequest(BaseModel):
     sql: str = Field(..., min_length=5)
     model_name: str = Field(default="mart_erp_custom_proposal")
     grain: list[str] = Field(default_factory=lambda: ["tenant_id"])
-    tenant_id: int = Field(default=1, ge=1)
-    business_owner: str = Field(default="finance-analytics@yubon.erp")
+    tenant_id: int | None = Field(default=None, ge=1)
+    erp_token: str | None = Field(default=None)
+    demo_user_id: str | None = Field(default=None)
+    bi_target: BITarget = Field(default="evidence_dev")
 
 
 def _build_stage1_prompt(manifest: dict[str, Any], tenant_id: int) -> str:
@@ -389,6 +403,13 @@ def create_erp_copilot_app(
             raise HTTPException(status_code=500, detail="Standalone ERP Governance Workbench UI missing.")
         return HTMLResponse(content=WORKBENCH_HTML_PATH.read_text(encoding="utf-8"))
 
+    @app.get("/api/identity/demo-users")
+    def list_demo_users() -> dict[str, Any]:
+        return {
+            "default_bi_target": os.getenv("ERP_BI_TARGET", "evidence_dev"),
+            "demo_users": [u.model_dump() for u in DEMO_ERP_USERS.values()],
+        }
+
     @app.post("/api/ask")
     def ask_erp_copilot(payload: AskRequest, request: Request) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -399,13 +420,27 @@ def create_erp_copilot_app(
         client_ip = request.client.host if request.client else "unknown"
         _check_rate_limit(client_ip)
 
+        try:
+            identity = resolve_erp_identity(
+                erp_token=payload.erp_token,
+                demo_user_id=payload.demo_user_id,
+                secret=app.state.handoff_secret,
+            )
+        except ERPAuthError as exc:
+            raise HTTPException(status_code=401, detail=f"Invalid ERP SSO token (Fail-Loud): {exc}") from exc
+
+        # Authoritative tenant_id: verified erp_token always overrides client payload
+        effective_tenant_id = identity.tenant_id if identity.auth_mode == "erp_sso_token" else payload.tenant_id
+        identity = identity.model_copy(update={"tenant_id": effective_tenant_id})
+
         llm = _get_llm()
         recent_history = [h.model_dump() for h in payload.history[-6:]]  # Up to 3 user/assistant turns
-        s1_sys = _build_stage1_prompt(manifest, payload.tenant_id)
+        s1_sys = _build_stage1_prompt(manifest, effective_tenant_id)
         s1_user = json.dumps(
             {
                 "question": q_text,
-                "tenant_id": payload.tenant_id,
+                "tenant_id": effective_tenant_id,
+                "user_department": identity.department,
                 "page": payload.context.page,
                 "active_filters": payload.context.active_filters,
                 "recent_history": recent_history,
@@ -433,7 +468,9 @@ def create_erp_copilot_app(
             )
             handoff_data = {
                 "question": q_text,
-                "tenant_id": payload.tenant_id,
+                "tenant_id": effective_tenant_id,
+                "identity": identity.model_dump(),
+                "bi_target": payload.bi_target,
                 "page": payload.context.page,
                 "active_filters": payload.context.active_filters,
                 "gap_status": "SOURCE_GAP",
@@ -452,7 +489,7 @@ def create_erp_copilot_app(
             elapsed = int((time.perf_counter() - t0) * 1000)
             lf = _log_langfuse(
                 question=q_text,
-                tenant_id=payload.tenant_id,
+                tenant_id=effective_tenant_id,
                 status="SOURCE_GAP",
                 sql=None,
                 answer=gap_reason,
@@ -463,6 +500,8 @@ def create_erp_copilot_app(
             return {
                 "status": "SOURCE_GAP",
                 "gap_status": "SOURCE_GAP",
+                "identity": identity.model_dump(),
+                "bi_target": payload.bi_target,
                 "answer": gap_reason,
                 "sql": None,
                 "rows": [],
@@ -477,7 +516,7 @@ def create_erp_copilot_app(
 
         # SQLGlot AST Gate (7 certified tables + tenant_id isolation)
         active_sql = str(sql)
-        ast_ok, ast_msg, referenced_tables = validate_erp_bigquery_sql(active_sql, payload.tenant_id)
+        ast_ok, ast_msg, referenced_tables = validate_erp_bigquery_sql(active_sql, effective_tenant_id)
         if not ast_ok:
             raise HTTPException(status_code=400, detail=f"Blocked by BigQuery SQLGlot AST Gate (Fail-Loud): {ast_msg}")
 
@@ -493,7 +532,7 @@ def create_erp_copilot_app(
                         question=q_text,
                         failed_sql=active_sql,
                         bq_error=exc.message,
-                        tenant_id=payload.tenant_id,
+                        tenant_id=effective_tenant_id,
                     )
                 except Exception as rep_exc:
                     raise HTTPException(
@@ -501,7 +540,7 @@ def create_erp_copilot_app(
                         detail=f"{exc.code}: {exc.message} (1-shot repair failed: {rep_exc})",
                     ) from exc
 
-                rep_ok, rep_msg, rep_refs = validate_erp_bigquery_sql(repaired_sql, payload.tenant_id)
+                rep_ok, rep_msg, rep_refs = validate_erp_bigquery_sql(repaired_sql, effective_tenant_id)
                 if not rep_ok:
                     raise HTTPException(
                         status_code=400,
@@ -522,7 +561,9 @@ def create_erp_copilot_app(
             gap_msg = "BigQuery returned 0 rows for this filter combination. Refusing to fabricate 0 or placeholder figures."
             handoff_data = {
                 "question": q_text,
-                "tenant_id": payload.tenant_id,
+                "tenant_id": effective_tenant_id,
+                "identity": identity.model_dump(),
+                "bi_target": payload.bi_target,
                 "page": payload.context.page,
                 "active_filters": payload.context.active_filters,
                 "gap_status": "EMPTY_RESULT",
@@ -536,6 +577,8 @@ def create_erp_copilot_app(
             return {
                 "status": "EMPTY_RESULT",
                 "gap_status": "EMPTY_RESULT",
+                "identity": identity.model_dump(),
+                "bi_target": payload.bi_target,
                 "answer": gap_msg,
                 "sql": active_sql,
                 "rows": [],
@@ -622,7 +665,7 @@ def create_erp_copilot_app(
 
         lf = _log_langfuse(
             question=q_text,
-            tenant_id=payload.tenant_id,
+            tenant_id=effective_tenant_id,
             status="ANSWER",
             sql=active_sql,
             answer=answer_text,
@@ -633,7 +676,9 @@ def create_erp_copilot_app(
 
         handoff_data = {
             "question": q_text,
-            "tenant_id": payload.tenant_id,
+            "tenant_id": effective_tenant_id,
+            "identity": identity.model_dump(),
+            "bi_target": payload.bi_target,
             "page": payload.context.page,
             "active_filters": payload.context.active_filters,
             "gap_status": resolved_gap_status,
@@ -651,6 +696,8 @@ def create_erp_copilot_app(
         return {
             "status": "ANSWER",
             "gap_status": resolved_gap_status,
+            "identity": identity.model_dump(),
+            "bi_target": payload.bi_target,
             "answer": answer_text,
             "primary_value": primary_value,
             "unit": unit,
@@ -679,9 +726,28 @@ def create_erp_copilot_app(
 
     @app.post("/api/workbench/propose-bundle")
     def propose_workbench_bundle(req: ProposeBundleRequest) -> dict[str, Any]:
-        ok, msg, refs = validate_erp_bigquery_sql(req.sql, req.tenant_id)
+        try:
+            identity = resolve_erp_identity(
+                erp_token=req.erp_token,
+                demo_user_id=req.demo_user_id,
+                secret=app.state.handoff_secret,
+            )
+        except ERPAuthError as exc:
+            raise HTTPException(status_code=401, detail=f"Invalid ERP SSO token (Fail-Loud): {exc}") from exc
+
+        effective_tenant_id = identity.tenant_id if identity.auth_mode == "erp_sso_token" else (req.tenant_id or identity.tenant_id)
+        identity = identity.model_copy(update={"tenant_id": effective_tenant_id})
+
+        ok, msg, refs = validate_erp_bigquery_sql(req.sql, effective_tenant_id)
         if not ok:
             raise HTTPException(status_code=400, detail=f"Cannot propose bundle — AST Gate failed: {msg}")
+
+        triage = triage_erp_asset_proposal(
+            sql=req.sql,
+            referenced_tables=refs,
+            proposed_grain=req.grain,
+            identity=identity,
+        )
 
         sources = [DataSourceRef(relation=r.split(".")[-1], catalog_ref=r) for r in refs]
         qspec = QuerySpec(
@@ -689,34 +755,94 @@ def create_erp_copilot_app(
             dialect="bigquery",
             data_sources=sources,
             raw_sql_override=req.sql,
-            tenant_id=req.tenant_id,
+            tenant_id=effective_tenant_id,
         )
         bundle = build_dbt_and_lightdash_bundle(
             query_spec=qspec,
             model_name=req.model_name,
             grain=req.grain,
-            business_owner=req.business_owner,
+            business_owner=triage.model_owner,
             schema_name="erp_gold",
         )
-        files = {
-            f"dataops/dbt_bigquery/models/gold/{bundle.bi_asset_manifest.model_name}.sql": bundle.dbt_sql,
-            f"dataops/dbt_bigquery/models/gold/{bundle.bi_asset_manifest.model_name}.yml": bundle.schema_yaml,
-            f"dataops/lightdash/{bundle.bi_asset_manifest.model_name}_explore.yml": bundle.lightdash_yaml,
-        }
+        bi_artifact = render_bi_semantic_artifact(
+            bi_target=req.bi_target,
+            model_name=bundle.bi_asset_manifest.model_name,
+            question=req.question,
+            grain=req.grain,
+            lightdash_yaml=bundle.lightdash_yaml,
+            triage=triage,
+        )
+        target_table = (
+            triage.target_existing_table
+            if triage.action in ("ADD_SEMANTIC_METRIC_ONLY", "EXTEND_EXISTING_MODEL") and triage.target_existing_table
+            else f"erp_gold.{bundle.bi_asset_manifest.model_name}"
+        )
+        manifest_patch = build_manifest_metric_patch(
+            metric_key=bundle.bi_asset_manifest.model_name,
+            table_name=target_table,
+            sql=req.sql,
+            question=req.question,
+            triage=triage,
+        )
+
+        # Annotate schema_yaml with cross-department requester & stakeholder governance metadata
+        enriched_schema_yaml = (
+            bundle.schema_yaml.rstrip()
+            + f"\n# Governance Attribution: owner={triage.model_owner} | "
+            f"requested_by_user={triage.requested_by_user} | "
+            f"requested_by_dept={triage.requested_by_dept} | "
+            f"stakeholders={triage.stakeholders}\n"
+        )
+
+        if triage.action == "ADD_SEMANTIC_METRIC_ONLY":
+            files = {
+                "services/erp_semantic_manifest.json": json.dumps(manifest_patch, indent=2, ensure_ascii=False),
+            }
+            dbt_sql_out = "-- No new dbt model needed (ADD_SEMANTIC_METRIC_ONLY): all columns already exist in certified Gold table."
+        elif triage.action == "EXTEND_EXISTING_MODEL":
+            existing_short = (triage.target_existing_table or bundle.bi_asset_manifest.model_name).split(".")[-1]
+            dbt_sql_out = (
+                f"-- EXTEND EXISTING MODEL: dataops/dbt_bigquery/models/gold/{existing_short}.sql\n"
+                f"-- Preserved Model Owner: {triage.model_owner} | New Column Requested By: {triage.requested_by_user} ({triage.requested_by_dept})\n"
+                + bundle.dbt_sql
+            )
+            files = {
+                f"dataops/dbt_bigquery/models/gold/{existing_short}.sql": dbt_sql_out,
+                f"dataops/dbt_bigquery/models/gold/{existing_short}.yml": enriched_schema_yaml,
+                bi_artifact["file_path"]: bi_artifact["content"],
+                "services/erp_semantic_manifest.json": json.dumps(manifest_patch, indent=2, ensure_ascii=False),
+            }
+        else:
+            dbt_sql_out = bundle.dbt_sql
+            files = {
+                f"dataops/dbt_bigquery/models/gold/{bundle.bi_asset_manifest.model_name}.sql": dbt_sql_out,
+                f"dataops/dbt_bigquery/models/gold/{bundle.bi_asset_manifest.model_name}.yml": enriched_schema_yaml,
+                bi_artifact["file_path"]: bi_artifact["content"],
+                "services/erp_semantic_manifest.json": json.dumps(manifest_patch, indent=2, ensure_ascii=False),
+            }
+
         pr = orchestrate_draft_pr(
             model_name=bundle.bi_asset_manifest.model_name,
             question=req.question,
             files=files,
-            validation_summary=f"BigQuery SQLGlot AST passed ({msg}); enforced schema.yml contract generated.",
+            validation_summary=(
+                f"Triage: {triage.action} | Owner: {triage.model_owner} | "
+                f"Requester: {triage.requested_by_user} ({triage.requested_by_dept}) | "
+                f"BigQuery AST: {msg}"
+            ),
+            lightdash_status=f"BI_TARGET:{req.bi_target}",
         )
         return {
             "spec_id": qspec.spec_id,
             "spec_hash": qspec.compute_spec_hash(),
             "model_name": bundle.bi_asset_manifest.model_name,
+            "identity": identity.model_dump(),
+            "triage": triage.model_dump(),
             "ast_summary": msg,
-            "dbt_sql": bundle.dbt_sql,
-            "schema_yaml": bundle.schema_yaml,
-            "lightdash_yaml": bundle.lightdash_yaml,
+            "dbt_sql": dbt_sql_out,
+            "schema_yaml": enriched_schema_yaml,
+            "bi_artifact": bi_artifact,
+            "manifest_patch": manifest_patch,
             "draft_pr": pr.model_dump(),
         }
 
