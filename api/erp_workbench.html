@@ -176,9 +176,11 @@
 
         const badge = document.getElementById('gap-badge');
         badge.textContent = hf.gap_status || 'HANDOFF';
-        badge.className = hf.gap_status === 'SEMANTIC_GAP'
-          ? 'px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-300'
-          : 'px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-emerald-100 text-emerald-800 border border-emerald-200';
+        badge.className = hf.gap_status === 'SOURCE_GAP'
+          ? 'px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-rose-100 text-rose-900 border border-rose-300'
+          : hf.gap_status === 'SEMANTIC_GAP'
+            ? 'px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-amber-100 text-amber-900 border border-amber-300'
+            : 'px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-emerald-100 text-emerald-800 border border-emerald-200';
 
         const metaParts = [`Page: ${hf.page || 'BI'}`, `Tenant: ${hf.tenant_id || 1}`];
         if (hf.dry_run_bytes != null) metaParts.push(`Dry-Run: ${Number(hf.dry_run_bytes).toLocaleString()} bytes`);

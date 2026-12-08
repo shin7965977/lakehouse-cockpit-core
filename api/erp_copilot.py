@@ -33,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKBENCH_HTML_PATH = REPO_ROOT / "api" / "erp_workbench.html"
 load_dotenv(REPO_ROOT / ".env")
 
-DEFAULT_GEMINI_MODEL = os.getenv("ERP_GEMINI_MODEL", os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
+DEFAULT_GEMINI_MODEL = os.getenv("ERP_GEMINI_MODEL", os.getenv("GEMINI_MODEL", "gemini-4-hydrogen"))
 RATE_LIMIT_MAX_REQUESTS = 20
 RATE_LIMIT_WINDOW_SECONDS = 60
 MAX_QUESTION_LENGTH = 500
@@ -219,18 +219,51 @@ def _build_stage1_prompt(manifest: dict[str, Any], tenant_id: int) -> str:
         f"2. For any of the 5 business marts (`mart_executive_monthly_pl`, `mart_sales_customer_performance`, "
         f"`mart_procurement_supplier_spend`, `fct_invoices`, `mart_customer_rfm`), you MUST include a top-level "
         f"`WHERE tenant_id = {tenant_id}` predicate.\n"
-        "3. Use BigQuery Standard SQL syntax with backticked full table names.\n"
-        "4. If the user asks for a metric, table, or external dataset NOT covered by the 7 certified tables "
-        "(e.g., HR payroll, inventory stockouts, ad spend, or a new uncertified KPI), set status='SEMANTIC_GAP' "
-        "and explain what is missing instead of inventing tables.\n\n"
+        "3. BigQuery Standard SQL Rules:\n"
+        "   - Use backticked full table names.\n"
+        "   - NEVER nest aggregate functions (e.g. `SUM(SUM(...))` or `AVG(COUNT(...))` is illegal in BigQuery). Use a `WITH` CTE for multi-stage aggregations.\n"
+        "   - Compute ALL requested totals, ratios, or percentages directly in SQL (using `SAFE_DIVIDE(...)`, `SUM(...) OVER()`, or CTEs) so the answer layer never does mental math.\n"
+        "4. Gap Taxonomy (pick status carefully):\n"
+        "   - `SOURCE_GAP`: requested domain/columns do NOT exist in any of the 7 certified tables (e.g., HR payroll, inventory stockouts, ad spend). Set `sql=null`.\n"
+        "   - `SEMANTIC_GAP`: computable from the 7 certified tables, but NOT yet defined in `certified_metrics` (e.g., supplier receipt rate, city credit-memo rate). Provide valid BigQuery `sql` so the user gets an answer AND can promote it to a new dbt Gold mart.\n"
+        "   - `ANSWER`: directly covered by an existing metric in `certified_metrics`. Provide valid BigQuery `sql`.\n\n"
         f"CERTIFIED ERP BIGQUERY MANIFEST:\n{json.dumps(manifest, indent=2)}\n\n"
         "Return ONLY valid JSON:\n"
-        '{"status": "ANSWER" | "SEMANTIC_GAP", '
-        '"sql": "<single BigQuery SELECT or null>", '
+        '{"status": "ANSWER" | "SEMANTIC_GAP" | "SOURCE_GAP", '
+        '"sql": "<single BigQuery SELECT or null when SOURCE_GAP>", '
         '"gap_reason": "<string or null>", '
-        '"suggested_model_name": "<snake_case mart name, e.g. mart_dept_budget_variance>", '
+        '"suggested_model_name": "<snake_case mart name, e.g. mart_city_credit_memo_rate>", '
         '"grain": ["<grain column 1>", "..."]}'
     )
+
+
+def _repair_bigquery_sql_once(
+    llm: CopilotLLM,
+    *,
+    question: str,
+    failed_sql: str,
+    bq_error: str,
+    tenant_id: int,
+) -> str:
+    """1-shot bounded SQL repair when BigQuery dry-run rejects syntax (e.g., nested aggregation)."""
+    repair_sys = (
+        "You are a BigQuery Standard SQL Repair specialist.\n"
+        "Fix the BigQuery dry-run syntax error in the SQL below:\n"
+        f"- Preserve `WHERE tenant_id = {tenant_id}` on every tenant-scoped table.\n"
+        "- NEVER nest aggregate functions like SUM(SUM(...)); rewrite with a `WITH` CTE.\n"
+        "- Only reference the exact certified table(s) already used.\n"
+        'Return ONLY valid JSON: {"sql": "<repaired single BigQuery SELECT>"}.'
+    )
+    repair_user = json.dumps(
+        {"question": question, "failed_sql": failed_sql, "bigquery_error": bq_error},
+        ensure_ascii=False,
+    )
+    res = llm.generate(repair_sys, repair_user, json_mode=True)
+    parsed = _extract_json(res.text)
+    repaired = str(parsed.get("sql") or "").strip()
+    if not repaired:
+        raise ValueError("Repair LLM returned empty SQL.")
+    return repaired
 
 
 def _evaluate_sql_grounding(rows: list[dict[str, Any]], primary_value: float | str | None, metrics: list[dict[str, Any]]) -> dict[str, Any]:
@@ -393,17 +426,17 @@ def create_erp_copilot_app(
 
         base_url = str(request.base_url).rstrip("/")
 
-        if status == "SEMANTIC_GAP" or not sql:
+        if status == "SOURCE_GAP" or not sql:
             gap_reason = str(
                 s1_parsed.get("gap_reason")
-                or "Requested metric or table is not yet covered by the 7 certified ERP BigQuery Gold tables."
+                or "Requested domain or columns do not exist in the 7 certified ERP BigQuery tables."
             )
             handoff_data = {
                 "question": q_text,
                 "tenant_id": payload.tenant_id,
                 "page": payload.context.page,
                 "active_filters": payload.context.active_filters,
-                "gap_status": "SEMANTIC_GAP",
+                "gap_status": "SOURCE_GAP",
                 "gap_reason": gap_reason,
                 "sql": "",
                 "referenced_tables": [],
@@ -412,15 +445,15 @@ def create_erp_copilot_app(
             }
             token = encode_handoff_token(handoff_data, secret=app.state.handoff_secret)
             checks = {
-                "structured": {"passed": True, "reason": "Explicit SEMANTIC_GAP triage returned."},
+                "structured": {"passed": True, "reason": "Explicit SOURCE_GAP triage returned."},
                 "sql": {"passed": True, "reason": "N/A (Blocked before BigQuery execution)."},
-                "faithfulness": {"passed": True, "reason": "Fail-Loud semantic gap notice."},
+                "faithfulness": {"passed": True, "reason": "Fail-Loud missing source notice."},
             }
             elapsed = int((time.perf_counter() - t0) * 1000)
             lf = _log_langfuse(
                 question=q_text,
                 tenant_id=payload.tenant_id,
-                status="SEMANTIC_GAP",
+                status="SOURCE_GAP",
                 sql=None,
                 answer=gap_reason,
                 checks=checks,
@@ -428,12 +461,13 @@ def create_erp_copilot_app(
                 latency_ms=elapsed,
             )
             return {
-                "status": "SEMANTIC_GAP",
-                "gap_status": "SEMANTIC_GAP",
+                "status": "SOURCE_GAP",
+                "gap_status": "SOURCE_GAP",
                 "answer": gap_reason,
                 "sql": None,
                 "rows": [],
                 "dry_run_bytes": None,
+                "sql_repaired": False,
                 "checks": checks,
                 "langfuse": lf,
                 "handoff_token": token,
@@ -442,15 +476,47 @@ def create_erp_copilot_app(
             }
 
         # SQLGlot AST Gate (7 certified tables + tenant_id isolation)
-        ast_ok, ast_msg, referenced_tables = validate_erp_bigquery_sql(str(sql), payload.tenant_id)
+        active_sql = str(sql)
+        ast_ok, ast_msg, referenced_tables = validate_erp_bigquery_sql(active_sql, payload.tenant_id)
         if not ast_ok:
             raise HTTPException(status_code=400, detail=f"Blocked by BigQuery SQLGlot AST Gate (Fail-Loud): {ast_msg}")
 
-        # BigQuery Read-Only Execution (with mandatory dry_run=True cap)
+        # BigQuery Read-Only Execution (with mandatory dry_run=True cap + 1-shot bounded dry-run syntax repair)
+        sql_repaired = False
         try:
-            exec_res = app.state.bq_adapter.execute_readonly(str(sql), max_rows=50)
+            exec_res = app.state.bq_adapter.execute_readonly(active_sql, max_rows=50)
         except WarehouseAdapterError as exc:
-            raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.message}") from exc
+            if exc.code == "BIGQUERY_DRY_RUN_FAILED":
+                try:
+                    repaired_sql = _repair_bigquery_sql_once(
+                        llm,
+                        question=q_text,
+                        failed_sql=active_sql,
+                        bq_error=exc.message,
+                        tenant_id=payload.tenant_id,
+                    )
+                except Exception as rep_exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"{exc.code}: {exc.message} (1-shot repair failed: {rep_exc})",
+                    ) from exc
+
+                rep_ok, rep_msg, rep_refs = validate_erp_bigquery_sql(repaired_sql, payload.tenant_id)
+                if not rep_ok:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Repaired SQL blocked by AST Gate (Fail-Loud): {rep_msg}",
+                    ) from exc
+                try:
+                    exec_res = app.state.bq_adapter.execute_readonly(repaired_sql, max_rows=50)
+                    active_sql = repaired_sql
+                    ast_msg = rep_msg
+                    referenced_tables = rep_refs
+                    sql_repaired = True
+                except WarehouseAdapterError as exc2:
+                    raise HTTPException(status_code=400, detail=f"{exc2.code}: {exc2.message}") from exc2
+            else:
+                raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.message}") from exc
 
         if exec_res.row_count == 0:
             gap_msg = "BigQuery returned 0 rows for this filter combination. Refusing to fabricate 0 or placeholder figures."
@@ -461,7 +527,7 @@ def create_erp_copilot_app(
                 "active_filters": payload.context.active_filters,
                 "gap_status": "EMPTY_RESULT",
                 "gap_reason": gap_msg,
-                "sql": str(sql),
+                "sql": active_sql,
                 "referenced_tables": referenced_tables,
                 "suggested_model_name": suggested_model,
                 "grain": grain,
@@ -471,9 +537,10 @@ def create_erp_copilot_app(
                 "status": "EMPTY_RESULT",
                 "gap_status": "EMPTY_RESULT",
                 "answer": gap_msg,
-                "sql": str(sql),
+                "sql": active_sql,
                 "rows": [],
                 "dry_run_bytes": exec_res.dry_run_bytes,
+                "sql_repaired": sql_repaired,
                 "checks": {
                     "structured": {"passed": True, "reason": "Fail-Loud 0-row guardrail triggered."},
                     "sql": {"passed": False, "reason": "BigQuery returned 0 rows."},
@@ -485,10 +552,13 @@ def create_erp_copilot_app(
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
             }
 
-        # Stage 2: Universal Metric Envelope Synthesis
+        # Stage 2: Universal Metric Envelope Synthesis (STRICTLY NO LLM MENTAL MATH)
         s2_sys = (
             "You are Yubon ERP's executive financial assistant. Respond in the same language as the user's question "
             "(Traditional Chinese if asked in Chinese, otherwise English), concisely citing exact numbers from BigQuery rows.\n"
+            "STRICT ANTI-ARITHMETIC RULE: NEVER compute new sums, totals, averages, differences, or percentages in your head. "
+            "ONLY cite numbers that appear verbatim in `sql_rows`. If `sql_rows` has multiple breakdown rows without a grand-total column, "
+            "set `primary_value` to null and place each row's verbatim SQL number in `metrics[]`.\n"
             "Return ONLY valid JSON matching this Universal Metric Envelope:\n"
             '{"primary_value": <number|string|null>, "unit": "<TWD|%|count|null>", '
             '"metrics": [{"label": "<short label>", "value": <number|string>, "unit": "<TWD|%|count|null>"}], '
@@ -540,11 +610,21 @@ def create_erp_copilot_app(
         checks = {"structured": l1, "sql": l2, "faithfulness": l3}
         elapsed = int((time.perf_counter() - t0) * 1000)
 
+        resolved_gap_status = "SEMANTIC_GAP" if status == "SEMANTIC_GAP" else "CERTIFIED"
+        resolved_gap_reason = str(
+            s1_parsed.get("gap_reason")
+            or (
+                "Computable from ERP Gold tables, not yet certified in Semantic Layer — ready to promote."
+                if resolved_gap_status == "SEMANTIC_GAP"
+                else "Answered using certified ERP Gold metric."
+            )
+        )
+
         lf = _log_langfuse(
             question=q_text,
             tenant_id=payload.tenant_id,
             status="ANSWER",
-            sql=str(sql),
+            sql=active_sql,
             answer=answer_text,
             checks=checks,
             dry_run_bytes=exec_res.dry_run_bytes,
@@ -556,9 +636,9 @@ def create_erp_copilot_app(
             "tenant_id": payload.tenant_id,
             "page": payload.context.page,
             "active_filters": payload.context.active_filters,
-            "gap_status": "PROMOTE_CANDIDATE",
-            "gap_reason": "Validated BigQuery exploration ready for governed dbt Gold promotion.",
-            "sql": str(sql),
+            "gap_status": resolved_gap_status,
+            "gap_reason": resolved_gap_reason,
+            "sql": active_sql,
             "referenced_tables": referenced_tables,
             "dry_run_bytes": exec_res.dry_run_bytes,
             "suggested_model_name": suggested_model,
@@ -570,12 +650,13 @@ def create_erp_copilot_app(
 
         return {
             "status": "ANSWER",
-            "gap_status": "PROMOTE_CANDIDATE",
+            "gap_status": resolved_gap_status,
             "answer": answer_text,
             "primary_value": primary_value,
             "unit": unit,
             "metrics": metrics,
-            "sql": str(sql),
+            "sql": active_sql,
+            "sql_repaired": sql_repaired,
             "referenced_tables": referenced_tables,
             "rows": exec_res.rows[:20],
             "row_count": exec_res.row_count,
