@@ -189,7 +189,7 @@ def run_live_e2e(runner: Any) -> None:
         },
     )
     _assert(code == 200, f"Gate 7 /api/ask failed (HTTP {code}): {golden}")
-    _assert(golden.get("status") == "OK", f"Gate 7 expected status=OK, got {golden}")
+    _assert(golden.get("status") == "ANSWER", f"Gate 7 expected status=ANSWER, got {golden}")
     _assert(golden.get("primary_value") is not None, f"Gate 7 missing primary_value: {golden}")
     actual_val = float(golden["primary_value"])
     _assert(
@@ -197,7 +197,7 @@ def run_live_e2e(runner: Any) -> None:
         f"Gate 7 numeric mismatch! expected={expected_2025_net_sales}, actual={actual_val}, sql={golden.get('sql')}",
     )
     g_checks = golden.get("checks") or {}
-    for key in ("sql", "faithfulness", "citation"):
+    for key in ("structured", "sql", "faithfulness"):
         _assert(g_checks.get(key, {}).get("passed") is True, f"Gate 7 check {key} failed: {g_checks}")
     results.append(("7. Closed-Period Golden Numeric (2025 Net Sales)", f"OK (value={actual_val:.2f} == {expected_2025_net_sales:.2f}, 3/3 checks)"))
 
