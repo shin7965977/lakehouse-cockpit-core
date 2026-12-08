@@ -175,12 +175,15 @@
               <span class="text-xs font-bold uppercase tracking-wider text-slate-600">Draft PR Bundle (Requires Human Approval)</span>
               <div class="flex items-center gap-2">
                 <span id="out-pr-branch" class="text-[11px] font-mono text-slate-500"></span>
-                <button id="submit-pr-btn" type="button" class="px-2.5 py-1 rounded-md bg-emerald-700 text-white text-[11px] font-semibold hover:bg-emerald-800 transition cursor-pointer disabled:opacity-50">
+                <button id="submit-pr-btn" type="button" class="px-3 py-1 rounded-md bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 transition cursor-pointer disabled:opacity-50">
                   Submit Draft PR to GitHub
                 </button>
               </div>
             </div>
-            <div id="submit-pr-result" class="hidden mb-2 p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900"></div>
+            <div id="pr-created-banner" class="hidden mb-2 p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-2">
+              <span id="pr-created-msg" class="font-semibold"></span>
+              <a id="pr-created-link" href="#" target="_blank" rel="noopener noreferrer" class="underline font-mono font-bold text-emerald-800">Open Draft PR &nearr;</a>
+            </div>
             <pre id="out-pr-body" class="p-3 rounded-lg bg-slate-50 border border-slate-200 text-slate-800 text-xs overflow-x-auto whitespace-pre-wrap"></pre>
           </div>
         </div>
@@ -195,7 +198,7 @@
   <script>
     let lockedTenantId = 1;
     let activeErpToken = new URLSearchParams(window.location.search).get('erp_token') || null;
-    let lastDraftPR = null;
+    let latestDraftPr = null;
 
     function showError(msg) {
       const el = document.getElementById('error-banner');
@@ -314,11 +317,11 @@
         document.getElementById('out-bi-path').textContent = bi.file_path || '';
         document.getElementById('out-bi-content').textContent = bi.content || '';
 
+        latestDraftPr = data.draft_pr;
+        document.getElementById('pr-created-banner').classList.add('hidden');
         document.getElementById('out-manifest-patch').textContent = JSON.stringify(data.manifest_patch, null, 2);
         document.getElementById('out-pr-branch').textContent = `Branch: ${data.draft_pr.branch_name} (${data.draft_pr.pr_mode})`;
         document.getElementById('out-pr-body').textContent = `${data.draft_pr.title}\n\n${data.draft_pr.body_markdown}`;
-        lastDraftPR = data.draft_pr;
-        document.getElementById('submit-pr-result').classList.add('hidden');
       } catch (err) {
         showError(err.message);
       } finally {
@@ -327,29 +330,29 @@
       }
     }
 
-    async function submitDraftPR() {
-      if (!lastDraftPR) return;
+    async function submitDraftPrToGitHub() {
+      if (!latestDraftPr) return;
       clearError();
       const btn = document.getElementById('submit-pr-btn');
-      const resEl = document.getElementById('submit-pr-result');
       btn.disabled = true;
-      btn.textContent = 'Submitting Draft PR...';
+      btn.textContent = 'Creating Draft PR...';
       try {
         const res = await fetch('/api/workbench/submit-pr', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            branch_name: lastDraftPR.branch_name,
-            title: lastDraftPR.title,
-            body_markdown: lastDraftPR.body_markdown,
-            files: lastDraftPR.files,
-            base_branch: 'main',
+            branch_name: latestDraftPr.branch_name,
+            title: latestDraftPr.title,
+            body_markdown: latestDraftPr.body_markdown,
+            files: latestDraftPr.files,
           }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-        resEl.innerHTML = `Draft PR #${data.pr_number} created on <code>${data.repo}</code>: <a href="${data.pr_url}" target="_blank" rel="noopener noreferrer" class="underline font-bold">${data.pr_url} &nearr;</a>`;
-        resEl.classList.remove('hidden');
+        document.getElementById('pr-created-msg').textContent = `Draft PR Created on branch ${data.branch_name}`;
+        const link = document.getElementById('pr-created-link');
+        link.href = data.pr_url || '#';
+        document.getElementById('pr-created-banner').classList.remove('hidden');
       } catch (err) {
         showError(err.message);
       } finally {
@@ -359,7 +362,7 @@
     }
 
     document.getElementById('propose-btn').addEventListener('click', proposeBundle);
-    document.getElementById('submit-pr-btn').addEventListener('click', submitDraftPR);
+    document.getElementById('submit-pr-btn').addEventListener('click', submitDraftPrToGitHub);
     document.querySelectorAll('.copy-btn').forEach(b => {
       b.addEventListener('click', () => {
         const target = document.getElementById(b.dataset.copy);

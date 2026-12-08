@@ -174,3 +174,55 @@ def test_propose_bundle_supports_all_bi_targets_and_includes_manifest_patch() ->
         assert "data_type: FLOAT64" in data["schema_yaml"]
         assert "data_type: varchar" not in data["schema_yaml"]
         assert "data_type: double" not in data["schema_yaml"]
+
+
+def test_submit_pr_fails_loud_without_token_and_creates_draft_pr_with_mock(monkeypatch) -> None:
+    app = create_erp_copilot_app(
+        llm_client=_StubLLM(),
+        bq_adapter=BigQueryAdapter(client=_FakeBQClient()),
+        handoff_secret="sso-secret",
+    )
+    client = TestClient(app)
+
+    payload = {
+        "branch_name": "ae/propose-mart_city_cm_rate-abc123",
+        "title": "[Draft][AE Workbench] Propose governed asset: mart_city_cm_rate",
+        "body_markdown": "Draft PR body",
+        "files": {
+            "dataops/dbt_bigquery/models/gold/mart_city_cm_rate.sql": "SELECT 1",
+        },
+        "demo_user_id": "u_sales_01",
+    }
+
+    # 1. Fail-Loud 503 when GITHUB_TOKEN is missing
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("AE_GITHUB_REPO", raising=False)
+    r_fail = client.post("/api/workbench/submit-pr", json=payload)
+    assert r_fail.status_code == 503, r_fail.text
+    assert "GITHUB_TOKEN" in r_fail.text
+
+    # 2. Happy path with mocked GitHub API returning real Draft PR metadata
+    import api.erp_copilot as copilot_mod
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        copilot_mod,
+        "create_github_draft_pr",
+        lambda **kwargs: SimpleNamespace(
+            model_dump=lambda: {
+                "status": "DRAFT_PR_CREATED",
+                "pr_number": 999,
+                "pr_url": "https://github.com/and3330/Gong-Si-ERP-CMQi-Ye-Xi-Tong/pull/999",
+                "branch_name": kwargs["branch_name"],
+                "repo": "and3330/Gong-Si-ERP-CMQi-Ye-Xi-Tong",
+                "files_committed": list(kwargs["files"].keys()),
+            }
+        ),
+    )
+    r_ok = client.post("/api/workbench/submit-pr", json=payload)
+    assert r_ok.status_code == 200, r_ok.text
+    body = r_ok.json()
+    assert body["status"] == "DRAFT_PR_CREATED"
+    assert body["pr_number"] == 999
+    assert body["pr_url"].endswith("/pull/999")

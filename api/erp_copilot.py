@@ -35,7 +35,7 @@ from services.erp_governance_v2 import (
 )
 from services.erp_handoff import HandoffTokenError, decode_handoff_token, encode_handoff_token
 from services.query_spec import DataSourceRef, QuerySpec
-from services.release_orchestrator import orchestrate_draft_pr
+from services.release_orchestrator import create_github_draft_pr, orchestrate_draft_pr
 from services.warehouse_adapters import BigQueryAdapter, WarehouseAdapterError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -225,12 +225,11 @@ class ProposeBundleRequest(BaseModel):
     bi_target: BITarget = Field(default="evidence_dev")
 
 
-class SubmitDraftPRRequest(BaseModel):
+class SubmitPRRequest(BaseModel):
     branch_name: str = Field(..., min_length=3)
     title: str = Field(..., min_length=3)
-    body_markdown: str = Field(..., min_length=3)
+    body_markdown: str = Field(..., min_length=1)
     files: dict[str, str] = Field(..., min_length=1)
-    base_branch: str = Field(default="main")
 
 
 def _build_stage1_prompt(manifest: dict[str, Any], tenant_id: int) -> str:
@@ -855,77 +854,19 @@ def create_erp_copilot_app(
         }
 
     @app.post("/api/workbench/submit-pr")
-    def submit_draft_pr(req: SubmitDraftPRRequest) -> dict[str, Any]:
-        """Submit a real Draft PR to GitHub via REST API (strictly draft=True, Fail-Loud if GITHUB_TOKEN unset)."""
-        import base64
-        import urllib.error
-        import urllib.request
-
-        token = os.getenv("GITHUB_TOKEN", "").strip()
-        repo = os.getenv("AE_GITHUB_REPO", "and3330/Gong-Si-ERP-CMQi-Ye-Xi-Tong").strip()
-        if not token:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "GITHUB_TOKEN is not configured on Cloud Run (Fail-Loud). "
-                    "Add a fine-grained PAT (contents:write, pull_requests:write) to enable live GitHub Draft PR submission."
-                ),
+    def submit_workbench_pr(req: SubmitPRRequest) -> dict[str, Any]:
+        try:
+            res = create_github_draft_pr(
+                branch_name=req.branch_name,
+                title=req.title,
+                body_markdown=req.body_markdown,
+                files=req.files,
             )
-
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-
-        def _gh(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-            url = f"https://api.github.com/repos/{repo}/{path.lstrip('/')}"
-            data = json.dumps(body).encode("utf-8") if body is not None else None
-            request_obj = urllib.request.Request(url, data=data, headers=headers, method=method)
-            try:
-                with urllib.request.urlopen(request_obj, timeout=20) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                err_txt = exc.read().decode("utf-8", "ignore")
-                raise HTTPException(status_code=502, detail=f"GitHub API {method} {path} failed ({exc.code}): {err_txt}") from exc
-
-        base_ref = _gh("GET", f"git/ref/heads/{req.base_branch}")
-        base_sha = base_ref["object"]["sha"]
-        branch = f"{req.branch_name}-{int(time.time()) % 10000}"
-        _gh("POST", "git/refs", {"ref": f"refs/heads/{branch}", "sha": base_sha})
-
-        for file_path, content in req.files.items():
-            encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
-            _gh(
-                "PUT",
-                f"contents/{file_path.lstrip('/')}",
-                {
-                    "message": f"chore(workbench): propose {file_path}",
-                    "content": encoded,
-                    "branch": branch,
-                },
-            )
-
-        pr_resp = _gh(
-            "POST",
-            "pulls",
-            {
-                "title": req.title,
-                "body": req.body_markdown,
-                "head": branch,
-                "base": req.base_branch,
-                "draft": True,
-            },
-        )
-        return {
-            "status": "DRAFT_PR_CREATED",
-            "repo": repo,
-            "branch": branch,
-            "pr_number": pr_resp.get("number"),
-            "pr_url": pr_resp.get("html_url"),
-            "draft": True,
-        }
+            return res.model_dump()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"GitHub Draft PR submission failed (Fail-Loud): {exc}") from exc
 
     return app
 

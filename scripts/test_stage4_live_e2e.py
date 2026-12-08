@@ -176,10 +176,35 @@ def run_live_e2e(runner: Any) -> None:
     _assert("services/erp_semantic_manifest.json" in bundle["draft_pr"]["files"], "Missing erp_semantic_manifest.json in Draft PR")
     results.append(("6. 3-Way Triage & BigQuery Contract Bundle", "OK (EXTEND_EXISTING_MODEL, owner preserved, STRING/INT64, Evidence .sql, manifest patch)"))
 
+    # 7. Closed-Period Golden Numeric Accuracy (Frozen 2025 Full-Year Completed Net Sales)
+    # Ground truth verified directly against yubon-erp.erp_gold.mart_sales_customer_performance:
+    # SELECT SUM(net_sales_amount) WHERE tenant_id=1 AND is_completed=TRUE AND DATE(order_date) BETWEEN '2025-01-01' AND '2025-12-31' -> 10247923.0
+    expected_2025_net_sales = 10247923.0
+    code, golden = runner.post(
+        "/api/ask",
+        {
+            "question": "2025 年全年（2025-01-01 到 2025-12-31）已完成訂單的淨銷售總額（net_sales_amount）是多少？",
+            "tenant_id": 1,
+            "bi_target": "evidence_dev",
+        },
+    )
+    _assert(code == 200, f"Gate 7 /api/ask failed (HTTP {code}): {golden}")
+    _assert(golden.get("status") == "OK", f"Gate 7 expected status=OK, got {golden}")
+    _assert(golden.get("primary_value") is not None, f"Gate 7 missing primary_value: {golden}")
+    actual_val = float(golden["primary_value"])
+    _assert(
+        abs(actual_val - expected_2025_net_sales) <= 0.05,
+        f"Gate 7 numeric mismatch! expected={expected_2025_net_sales}, actual={actual_val}, sql={golden.get('sql')}",
+    )
+    g_checks = golden.get("checks") or {}
+    for key in ("sql", "faithfulness", "citation"):
+        _assert(g_checks.get(key, {}).get("passed") is True, f"Gate 7 check {key} failed: {g_checks}")
+    results.append(("7. Closed-Period Golden Numeric (2025 Net Sales)", f"OK (value={actual_val:.2f} == {expected_2025_net_sales:.2f}, 3/3 checks)"))
+
     print("\n=== STAGE 4 LIVE E2E INTEGRATION REPORT ===")
     for name, status in results:
         print(f"  [PASS] {name}: {status}")
-    print("ALL 6 LIVE E2E GATES PASSED!")
+    print("ALL 7 LIVE E2E GATES PASSED!")
 
 
 def main() -> None:
