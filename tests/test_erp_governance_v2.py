@@ -226,3 +226,50 @@ def test_submit_pr_fails_loud_without_token_and_creates_draft_pr_with_mock(monke
     assert body["status"] == "DRAFT_PR_CREATED"
     assert body["pr_number"] == 999
     assert body["pr_url"].endswith("/pull/999")
+
+
+def test_propose_bundle_strips_adhoc_filters_projects_tenant_id_and_uses_bi_agnostic_pr_body() -> None:
+    app = create_erp_copilot_app(
+        llm_client=_StubLLM(),
+        bq_adapter=BigQueryAdapter(client=_FakeBQClient()),
+        handoff_secret="sso-secret",
+    )
+    client = TestClient(app)
+
+    r = client.post(
+        "/api/workbench/propose-bundle",
+        json={
+            "question": "請計算各供應商的收貨完成率",
+            "sql": (
+                "SELECT supplier_id, supplier_name, SUM(po_amount_twd) AS total_po_amount_twd, "
+                "SAFE_DIVIDE(SUM(receipt_amount_twd), SUM(po_amount_twd)) AS receipt_completion_rate "
+                "FROM `yubon-erp.erp_gold.mart_procurement_supplier_spend` "
+                "WHERE tenant_id = 1 AND month_start_date BETWEEN DATE '2021-08-31' AND DATE '2026-11-30' "
+                "GROUP BY supplier_id, supplier_name HAVING SUM(po_amount_twd) > 0 ORDER BY receipt_completion_rate DESC LIMIT 5"
+            ),
+            "model_name": "mart_procurement_supplier_receipt_rate",
+            "grain": ["tenant_id", "supplier_id"],
+            "demo_user_id": "u_fin_01",
+            "bi_target": "evidence_dev",
+        },
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()
+
+    # 1. PR body must be BI-agnostic (no Lightdash wording for evidence_dev)
+    pr_body = data["draft_pr"]["body_markdown"]
+    assert "## BI Target Impact" in pr_body
+    assert "Target BI System: `evidence_dev`" in pr_body
+    assert "Lightdash" not in pr_body
+
+    # 2. dbt Gold SQL must project & group by tenant_id, and strip hardcoded tenant_id = 1 / BETWEEN date window
+    dbt_sql = data["dbt_sql"]
+    assert "tenant_id" in dbt_sql
+    assert "tenant_id = 1" not in dbt_sql
+    assert "BETWEEN" not in dbt_sql.upper()
+    assert "LIMIT" not in dbt_sql.upper()
+
+    # 3. BigQuery contract must infer INT64 for *_id columns (tenant_id, supplier_id)
+    schema_yaml = data["schema_yaml"]
+    assert "name: supplier_id\n    data_type: INT64" in schema_yaml
+    assert "name: tenant_id\n    data_type: INT64" in schema_yaml

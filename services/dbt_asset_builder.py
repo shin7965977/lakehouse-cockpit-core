@@ -163,6 +163,67 @@ def _extract_ast_tables_and_columns(
     return upstream_tables, ast_dims, ast_aggs
 
 
+def _strip_adhoc_where_predicates(select_node: exp.Select) -> None:
+    """Remove single-tenant literal filters (tenant_id = 1) and hardcoded BETWEEN date windows from a Gold Mart."""
+    where_node = select_node.args.get("where")
+    if where_node is None or where_node.this is None:
+        return
+
+    def _split_and(node: exp.Expression) -> list[exp.Expression]:
+        if isinstance(node, exp.And):
+            return _split_and(node.this) + _split_and(node.expression)
+        return [node]
+
+    def _is_adhoc_predicate(pred: exp.Expression) -> bool:
+        if isinstance(pred, exp.EQ):
+            cols = [c.name.lower() for c in pred.find_all(exp.Column)]
+            if cols == ["tenant_id"] and pred.find(exp.Literal) is not None:
+                return True
+        if isinstance(pred, exp.Between):
+            cols = [c.name.lower() for c in pred.find_all(exp.Column)]
+            if any("date" in c or "month" in c or "time" in c for c in cols):
+                return True
+        return False
+
+    kept = [p for p in _split_and(where_node.this) if not _is_adhoc_predicate(p)]
+    if not kept:
+        select_node.set("where", None)
+    else:
+        combined = kept[0]
+        for nxt in kept[1:]:
+            combined = exp.and_(combined, nxt)
+        where_node.set("this", combined)
+
+
+def _ensure_tenant_id_projected(select_node: exp.Select, grain: list[str]) -> None:
+    """Ensure multi-tenant Gold Marts project and group by tenant_id when tenant_id is part of the grain."""
+    if "tenant_id" not in {g.lower() for g in grain}:
+        return
+    projected_names = {
+        (e.alias_or_name or "").strip().lower()
+        for e in select_node.expressions
+        if not isinstance(e, exp.Star)
+    }
+    if "tenant_id" not in projected_names:
+        select_node.set("expressions", [exp.column("tenant_id"), *select_node.expressions])
+        group_node = select_node.args.get("group")
+        if group_node is not None and group_node.expressions:
+            group_names = {
+                (g.alias_or_name or "").strip().lower()
+                for g in group_node.expressions
+                if isinstance(g, exp.Column)
+            }
+            if "tenant_id" not in group_names:
+                # If GROUP BY uses positional integers (e.g. GROUP BY 1), shift them by +1
+                new_group_exprs: list[exp.Expression] = [exp.column("tenant_id")]
+                for g in group_node.expressions:
+                    if isinstance(g, exp.Literal) and g.is_int:
+                        new_group_exprs.append(exp.Literal.number(int(g.this) + 1))
+                    else:
+                        new_group_exprs.append(g)
+                group_node.set("expressions", new_group_exprs)
+
+
 def build_dbt_and_lightdash_bundle(
     *,
     query_spec: QuerySpec,
@@ -194,6 +255,9 @@ def build_dbt_and_lightdash_bundle(
         if isinstance(parsed_ast, (exp.Select, exp.Union)):
             parsed_ast.set("limit", None)
             parsed_ast.set("order", None)
+        if sql_dialect == "bigquery" and isinstance(parsed_ast, exp.Select):
+            _strip_adhoc_where_predicates(parsed_ast)
+            _ensure_tenant_id_projected(parsed_ast, grain)
         unbounded_sql = parsed_ast.sql(dialect=sql_dialect, pretty=True)
     except Exception:
         unbounded_sql = re.sub(r"\s+LIMIT\s+\d+\s*$", "", cleaned_raw, flags=re.IGNORECASE)
@@ -252,7 +316,7 @@ def build_dbt_and_lightdash_bundle(
     for col in all_cols:
         if col in col_types:
             dtype = col_types[col]
-        elif sql_dialect == "bigquery" and col.lower() == "tenant_id":
+        elif sql_dialect == "bigquery" and (col.lower() == "tenant_id" or col.lower().endswith("_id")):
             dtype = "INT64"
         else:
             dtype = default_num_type if col in agg_map else default_str_type

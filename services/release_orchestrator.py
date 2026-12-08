@@ -48,12 +48,25 @@ def orchestrate_draft_pr(
     title = f"[Draft][AE Workbench] Propose governed asset: {model_name}"
 
     file_list_md = "\n".join(f"- `{p}`" for p in sorted(files.keys()))
+    if lightdash_status.startswith("BI_TARGET:"):
+        bi_target_name = lightdash_status.split(":", 1)[1].strip() or "evidence_dev"
+        bi_impact_md = (
+            f"## BI Target Impact\n"
+            f"- Target BI System: `{bi_target_name}`\n"
+            f"- Certification Status: `PROPOSED_ASSET` (requires AE + Business Owner approval)\n\n"
+        )
+    else:
+        bi_impact_md = (
+            f"## BI / Lightdash Impact\n"
+            f"- Lightdash Status: `{lightdash_status}`\n"
+            f"- Certification Status: `PROPOSED_ASSET` (requires AE + Business Owner approval)\n\n"
+        )
+
     body_markdown = (
         f"## Business Question\n{question}\n\n"
         f"## Changed Files\n{file_list_md}\n\n"
         f"## Isolated Validation Evidence\n{validation_summary}\n\n"
-        f"## BI / Lightdash Impact\n- Lightdash Status: `{lightdash_status}`\n"
-        f"- Certification Status: `PROPOSED_ASSET` (requires AE + Business Owner approval)\n\n"
+        f"{bi_impact_md}"
         f"## Rollback Plan\n"
         f"1. Revert this PR commit and re-run production CI.\n"
         f"2. Drop candidate staging relation `{model_name}` if materialized.\n"
