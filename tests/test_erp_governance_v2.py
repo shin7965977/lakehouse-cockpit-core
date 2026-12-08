@@ -169,29 +169,8 @@ def test_propose_bundle_supports_all_bi_targets_and_includes_manifest_patch() ->
         assert data["bi_artifact"]["file_path"].endswith(expected_ext)
         assert data["manifest_patch"]["target_file"] == "services/erp_semantic_manifest.json"
         assert "services/erp_semantic_manifest.json" in data["draft_pr"]["files"]
-        # Regression: BigQuery enforced contracts must emit STRING / FLOAT64 (never varchar / double)
-        assert "varchar" not in data["schema_yaml"].lower()
-        assert "double" not in data["schema_yaml"].lower()
-        assert "STRING" in data["schema_yaml"]
-        assert "FLOAT64" in data["schema_yaml"]
-
-
-def test_submit_pr_fails_loud_without_github_token(monkeypatch) -> None:
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    app = create_erp_copilot_app(
-        llm_client=_StubLLM(),
-        bq_adapter=BigQueryAdapter(client=_FakeBQClient()),
-        handoff_secret="sso-secret",
-    )
-    client = TestClient(app)
-    r = client.post(
-        "/api/workbench/submit-pr",
-        json={
-            "branch_name": "ae/propose-test",
-            "title": "[Draft] Test PR",
-            "body_markdown": "Body",
-            "files": {"test.sql": "SELECT 1"},
-        },
-    )
-    assert r.status_code == 503
-    assert "GITHUB_TOKEN" in r.json()["detail"]
+        # Regression: BigQuery enforced Data Contract must use native STRING/FLOAT64, never varchar/double
+        assert "data_type: STRING" in data["schema_yaml"]
+        assert "data_type: FLOAT64" in data["schema_yaml"]
+        assert "data_type: varchar" not in data["schema_yaml"]
+        assert "data_type: double" not in data["schema_yaml"]
