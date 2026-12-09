@@ -43,6 +43,7 @@ def test_hybrid_search_matches_cross_lingual_vector_and_exact_bm25() -> None:
         EntityRecord("erp_gold.mart_executive_monthly_pl", "pl_section", "Operating Expense"),
         EntityRecord("erp_gold.mart_executive_monthly_pl", "department_name", "總經理室"),
         EntityRecord("erp_gold.mart_executive_monthly_pl", "department_name", "業務一部"),
+        EntityRecord("erp_gold.mart_sales_customer_performance", "department_name", "課程行銷部門"),
     ]
     idx = HybridEntityIndex(records, embedder=_DeterministicEmbedder())
     assert idx.vector_enabled is True
@@ -53,9 +54,11 @@ def test_hybrid_search_matches_cross_lingual_vector_and_exact_bm25() -> None:
     assert hits_rev[0].column == "pl_section"
     assert hits_rev[0].value == "Operating Revenue"
 
-    # 2. Exact CJK mention: "總經理室" -> department_name via BM25 + substring boost
+    # 2. Exact & abbreviated CJK mention: "總經理室" and "課程行銷部" -> "課程行銷部門"
     hits_dept = idx.search("總經理室今年費用多少？", top_k=5)
     assert any(h.column == "department_name" and h.value == "總經理室" for h in hits_dept)
+    hits_abbr = idx.search("幫課程行銷部訂一個 NSM", top_k=5)
+    assert any(h.column == "department_name" and h.value == "課程行銷部門" for h in hits_abbr)
 
     # 3. Low-cardinality summary exposes all pl_section values
     low_card = idx.low_cardinality_summary(max_distinct=12)

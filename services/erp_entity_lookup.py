@@ -140,10 +140,13 @@ class HybridEntityIndex:
                 df = self._df.get(qt, 0)
                 idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
                 score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / self._avgdl))
-            # Exact substring boost for direct entity mentions (e.g. "總經理室", "Operating Revenue")
+            # Exact & partial-prefix substring boost (handles e.g. "課程行銷部" -> "課程行銷部門")
             val_low = self.records[idx].value.lower()
-            if val_low and val_low in query.lower():
+            q_low = query.lower()
+            if val_low and val_low in q_low:
                 score += 5.0
+            elif len(val_low) >= 4 and val_low[:-1] in q_low:
+                score += 4.0
             scores.append(score)
         return scores
 
@@ -206,6 +209,7 @@ DYNAMIC_ENTITY_TARGETS: tuple[tuple[str, str, int], ...] = (
     ("erp_gold.mart_executive_monthly_pl", "account_type", 20),
     ("erp_gold.mart_executive_monthly_pl", "department_name", 100),
     ("erp_gold.mart_executive_monthly_pl", "account_name", 150),
+    ("erp_gold.mart_sales_customer_performance", "department_name", 100),
     ("erp_gold.mart_customer_rfm", "rfm_segment", 20),
     ("erp_gold.mart_sales_customer_performance", "customer_city", 100),
     ("erp_gold.mart_procurement_supplier_spend", "supplier_category", 50),
@@ -244,7 +248,7 @@ class CachedERPEntityLookup:
         matches = index.search(question, top_k=top_k)
         return {
             "mode": "hybrid_bm25_vector" if index.vector_enabled else "bm25_only",
-            "low_cardinality_dimensions": index.low_cardinality_summary(max_distinct=12),
+            "low_cardinality_dimensions": index.low_cardinality_summary(max_distinct=30),
             "matched_entities": [
                 {
                     "table": m.table,

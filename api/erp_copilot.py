@@ -293,6 +293,8 @@ def _build_stage1_prompt(manifest: dict[str, Any], tenant_id: int) -> str:
         "   - Use backticked full table names.\n"
         "   - NEVER nest aggregate functions (e.g. `SUM(SUM(...))` or `AVG(COUNT(...))` is illegal in BigQuery). Use a `WITH` CTE for multi-stage aggregations.\n"
         "   - Use exact dimension/entity string values from `resolved_entity_hints` in the user payload and strictly follow `business_rules` in the manifest (e.g. filter `pl_section = 'Operating Revenue'` instead of `account_number LIKE '4%'`).\n"
+        "   - If the user uses an abbreviated department/customer/supplier name (e.g. '課程行銷部' for '課程行銷部門'), map it to the closest match in `resolved_entity_hints` or filter with `LIKE '%...%'` rather than returning `SOURCE_GAP`.\n"
+        "   - Always write `gap_reason` in the SAME language as the user's question (Traditional Chinese if asked in Chinese).\n"
         "   - Compute ALL requested totals, ratios, or percentages directly in SQL (using `SAFE_DIVIDE(...)`, `SUM(...) OVER()`, or CTEs) so the answer layer never does mental math.\n"
         "4. Gap Taxonomy (pick status carefully):\n"
         "   - `SOURCE_GAP`: requested domain/columns do NOT exist in any of the 7 certified tables (e.g., HR payroll, inventory stockouts, ad spend). Set `sql=null`.\n"
