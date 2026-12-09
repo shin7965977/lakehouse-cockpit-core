@@ -330,7 +330,7 @@ def _judge_faithfulness_and_logic(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Single-call unified Judge verifying both Faithfulness (answer vs rows) and Business Logic (SQL & rows vs question)."""
     judge_sys = (
-        "You are a strict ERP financial QA Faithfulness & Business Logic Judge.\n"
+        "You are a strict ERP financial QA Faithfulness Judge (with Business Logic Check).\n"
         "Perform TWO checks in a single response:\n"
         "1. `faithful`: Verify whether `answer` faithfully reflects `sql_rows`, `primary_value`, `unit`, and `metrics`.\n"
         "   - FAIL if `answer` flips signs (e.g. calling a loss a profit), uses the wrong unit, or invents numbers absent from `sql_rows`.\n"
