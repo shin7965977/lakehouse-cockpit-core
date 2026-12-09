@@ -139,3 +139,35 @@ def test_unified_judge_catches_business_logic_contamination_in_single_call() -> 
     assert faith["passed"] is True
     assert logic["passed"] is False
     assert "4110" in logic["reason"]
+
+
+def test_max_question_length_allows_long_prompts_and_free_key_failover_order() -> None:
+    from api.erp_copilot import GeminiCopilotLLM, MAX_QUESTION_LENGTH
+
+    assert MAX_QUESTION_LENGTH >= 5000
+
+    # Verify Free-Key-First -> Paid-Key failover without calling live network
+    llm = GeminiCopilotLLM.__new__(GeminiCopilotLLM)
+    llm._model = "gemini-4-hydrogen"
+    llm._types = type("T", (), {"GenerateContentConfig": lambda **kw: kw})
+
+    tried: list[str] = []
+
+    class _FailFreeClient:
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                tried.append("free")
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+    class _OkPaidClient:
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                tried.append("paid")
+                return type("R", (), {"text": "ok-from-paid", "usage_metadata": None})()
+
+    llm._clients = [("free", _FailFreeClient()), ("paid", _OkPaidClient())]
+    reply = llm.generate("sys", "user")
+    assert tried == ["free", "paid"]
+    assert reply.text == "ok-from-paid"

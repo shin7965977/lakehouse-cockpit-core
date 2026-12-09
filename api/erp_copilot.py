@@ -50,7 +50,7 @@ load_dotenv(REPO_ROOT / ".env")
 DEFAULT_GEMINI_MODEL = os.getenv("ERP_GEMINI_MODEL", os.getenv("GEMINI_MODEL", "gemini-4-hydrogen"))
 RATE_LIMIT_MAX_REQUESTS = 20
 RATE_LIMIT_WINDOW_SECONDS = 60
-MAX_QUESTION_LENGTH = 500
+MAX_QUESTION_LENGTH = 8000
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 
 
@@ -67,38 +67,80 @@ class CopilotLLM(Protocol):
 
 
 class GeminiCopilotLLM:
-    """Live Google Gemini client (Fail-Loud when GEMINI_API_KEY is missing)."""
+    """Live Google Gemini client with Free-Key-First -> Paid-Key automatic failover and multimodal image support."""
 
-    def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        free_api_key: str | None = None,
+    ) -> None:
         from google import genai
         from google.genai import types
 
-        self._api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
-        if not self._api_key:
-            raise RuntimeError("Missing GEMINI_API_KEY environment variable (Fail-Loud).")
+        paid_key = (api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")).strip()
+        free_key = (free_api_key if free_api_key is not None else os.getenv("GEMINI_API_KEY_FREE", "")).strip()
+        keys: list[tuple[str, str]] = []
+        if free_key:
+            keys.append(("free", free_key))
+        if paid_key and paid_key != free_key:
+            keys.append(("paid", paid_key))
+        if not keys:
+            raise RuntimeError("Missing GEMINI_API_KEY (or GEMINI_API_KEY_FREE) environment variable (Fail-Loud).")
         self._model = (model or DEFAULT_GEMINI_MODEL).strip()
-        self._client = genai.Client(api_key=self._api_key)
+        self._clients = [(tier, genai.Client(api_key=k)) for tier, k in keys]
         self._types = types
 
-    def generate(self, system_prompt: str, user_prompt: str, *, json_mode: bool = False) -> LLMReply:
+    def _build_contents(self, user_prompt: str, images: list[dict[str, str]] | None = None) -> Any:
+        if not images:
+            return user_prompt
+        import base64
+
+        parts: list[Any] = [user_prompt]
+        for img in images[:4]:
+            b64 = (img.get("data_base64") or "").strip()
+            mime = (img.get("mime_type") or "image/png").strip()
+            if not b64:
+                continue
+            parts.append(self._types.Part.from_bytes(data=base64.b64decode(b64), mime_type=mime))
+        return parts
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = False,
+        images: list[dict[str, str]] | None = None,
+    ) -> LLMReply:
         cfg_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
             "temperature": 0.0,
         }
         if json_mode:
             cfg_kwargs["response_mime_type"] = "application/json"
-        resp = self._client.models.generate_content(
-            model=self._model,
-            contents=user_prompt,
-            config=self._types.GenerateContentConfig(**cfg_kwargs),
-        )
-        usage = getattr(resp, "usage_metadata", None)
-        return LLMReply(
-            text=(resp.text or "").strip(),
-            input_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
-            output_tokens=int(getattr(usage, "candidates_token_count", 0) or 0),
-            model=self._model,
-        )
+        contents = self._build_contents(user_prompt, images)
+        last_exc: Exception | None = None
+        for idx, (_tier, client) in enumerate(self._clients):
+            try:
+                resp = client.models.generate_content(
+                    model=self._model,
+                    contents=contents,
+                    config=self._types.GenerateContentConfig(**cfg_kwargs),
+                )
+                usage = getattr(resp, "usage_metadata", None)
+                return LLMReply(
+                    text=(resp.text or "").strip(),
+                    input_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
+                    output_tokens=int(getattr(usage, "candidates_token_count", 0) or 0),
+                    model=self._model,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if idx < len(self._clients) - 1:
+                    continue
+                raise
+        raise RuntimeError(f"All configured Gemini API keys failed: {last_exc}")
 
 
 def _extract_json(text: str) -> dict[str, Any]:
@@ -213,6 +255,7 @@ class AskRequest(BaseModel):
     erp_token: str | None = Field(default=None, description="Signed ERP SSO identity token (locks tenant_id, user_id, department)")
     demo_user_id: str | None = Field(default=None, description="Optional Demo Mode user ID when erp_token is absent")
     bi_target: BITarget = Field(default="evidence_dev")
+    images: list[dict[str, str]] = Field(default_factory=list, description="Optional pasted/uploaded images [{mime_type, data_base64}]")
 
 
 class DecodeHandoffRequest(BaseModel):
@@ -228,6 +271,7 @@ class ProposeBundleRequest(BaseModel):
     erp_token: str | None = Field(default=None)
     demo_user_id: str | None = Field(default=None)
     bi_target: BITarget = Field(default="evidence_dev")
+    images: list[dict[str, str]] = Field(default_factory=list, description="Optional pasted/uploaded images [{mime_type, data_base64}]")
 
 
 class SubmitPRRequest(BaseModel):
@@ -532,7 +576,11 @@ def create_erp_copilot_app(
         )
 
         try:
-            s1_res = llm.generate(s1_sys, s1_user, json_mode=True)
+            s1_res = (
+                llm.generate(s1_sys, s1_user, json_mode=True, images=payload.images)
+                if payload.images
+                else llm.generate(s1_sys, s1_user, json_mode=True)
+            )
             s1_parsed = _extract_json(s1_res.text)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Stage 1 SQL generation failed (Fail-Loud): {exc}") from exc
@@ -703,7 +751,11 @@ def create_erp_copilot_app(
             ensure_ascii=False,
         )
         try:
-            s2_res = llm.generate(s2_sys, s2_user, json_mode=True)
+            s2_res = (
+                llm.generate(s2_sys, s2_user, json_mode=True, images=payload.images)
+                if payload.images
+                else llm.generate(s2_sys, s2_user, json_mode=True)
+            )
             s2_parsed = _extract_json(s2_res.text)
             answer_text = str(s2_parsed.get("answer") or "").strip()
             struct_ok = bool(answer_text)
