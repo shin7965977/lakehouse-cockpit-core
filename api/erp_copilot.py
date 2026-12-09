@@ -333,6 +333,7 @@ def _judge_faithfulness_and_logic(
         "You are a strict ERP financial QA Faithfulness Judge (with Business Logic Check).\n"
         "Perform TWO checks in a single response:\n"
         "1. `faithful`: Verify whether `answer` faithfully reflects `sql_rows`, `primary_value`, `unit`, and `metrics`.\n"
+        "   - ALLOW standard display rounding (e.g. 7.76328 -> 7.76, 1.0993 -> +109.9%, 296929.0 -> 296,929).\n"
         "   - FAIL if `answer` flips signs (e.g. calling a loss a profit), uses the wrong unit, or invents numbers absent from `sql_rows`.\n"
         "2. `logic_ok`: Verify whether `sql` and `sql_rows` make business-logic sense for `question`:\n"
         "   - FAIL if category contamination occurs (e.g. asking for operating revenue but rows include cost/expense/income-tax accounts).\n"
@@ -680,16 +681,18 @@ def create_erp_copilot_app(
         # Stage 2: Universal Metric Envelope Synthesis (STRICTLY NO LLM MENTAL MATH)
         s2_sys = (
             "You are Yubon ERP's executive financial assistant. Respond in the same language as the user's question "
-            "(Traditional Chinese if asked in Chinese, otherwise English), concisely citing exact numbers from BigQuery rows.\n"
+            "(Traditional Chinese if asked in Chinese, otherwise English), citing figures grounded in `sql_rows`.\n"
             "STRICT ANTI-ARITHMETIC RULE: NEVER compute new sums, totals, averages, differences, or percentages in your head. "
-            "ONLY cite numbers that appear verbatim in `sql_rows`. If `sql_rows` has multiple breakdown rows without a grand-total column, "
+            "Put raw numeric values from `sql_rows` into `primary_value` and `metrics[].value`. If `sql_rows` has multiple breakdown rows without a grand-total column, "
             "set `primary_value` to null and place each row's verbatim SQL number in `metrics[]`.\n"
-            "READABLE FORMATTING RULE: For multi-item breakdowns or comparisons, format `answer` with a concise 1-line executive headline "
-            "followed by clean newline-separated bullet points (`- ...`) so executives can scan it in 3 seconds.\n"
+            "NATURAL MARKDOWN FORMATTING RULE: Format `answer` using clean, natural GitHub-style Markdown tailored to the question "
+            "(freely use headings `###`, numbered lists `1.`, nested bullet points `- `, **bold** emphasis, and `inline code` for key figures/metrics — do NOT force a rigid template). "
+            "For human readability in `answer`, format currency with thousands separators and drop trailing `.0` (e.g. `296,929 TWD`), "
+            "round decimals to 1–2 places (e.g. `7.76`), and express ratios as percentages (e.g. `+109.9%`, `-4.7%`) instead of raw 9-digit floats.\n"
             "Return ONLY valid JSON matching this Universal Metric Envelope:\n"
             '{"primary_value": <number|string|null>, "unit": "<TWD|%|count|null>", '
             '"metrics": [{"label": "<short label>", "value": <number|string>, "unit": "<TWD|%|count|null>"}], '
-            '"answer": "<concise headline + optional newline bullet points>"}'
+            '"answer": "<clean GitHub-style Markdown response>"}'
         )
         s2_user = json.dumps(
             {
