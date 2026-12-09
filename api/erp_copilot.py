@@ -638,10 +638,12 @@ def create_erp_copilot_app(
             "STRICT ANTI-ARITHMETIC RULE: NEVER compute new sums, totals, averages, differences, or percentages in your head. "
             "ONLY cite numbers that appear verbatim in `sql_rows`. If `sql_rows` has multiple breakdown rows without a grand-total column, "
             "set `primary_value` to null and place each row's verbatim SQL number in `metrics[]`.\n"
+            "READABLE FORMATTING RULE: For multi-item breakdowns or comparisons, format `answer` with a concise 1-line executive headline "
+            "followed by clean newline-separated bullet points (`- ...`) so executives can scan it in 3 seconds.\n"
             "Return ONLY valid JSON matching this Universal Metric Envelope:\n"
             '{"primary_value": <number|string|null>, "unit": "<TWD|%|count|null>", '
             '"metrics": [{"label": "<short label>", "value": <number|string>, "unit": "<TWD|%|count|null>"}], '
-            '"answer": "<concise 1-3 sentence answer>"}'
+            '"answer": "<concise headline + optional newline bullet points>"}'
         )
         s2_user = json.dumps(
             {
@@ -729,6 +731,13 @@ def create_erp_copilot_app(
         }
         token = encode_handoff_token(handoff_data, secret=app.state.handoff_secret)
 
+        try:
+            import sqlglot
+
+            formatted_sql = sqlglot.parse_one(active_sql, read="bigquery").sql(dialect="bigquery", pretty=True)
+        except Exception:
+            formatted_sql = active_sql
+
         return {
             "status": "ANSWER",
             "gap_status": resolved_gap_status,
@@ -738,7 +747,7 @@ def create_erp_copilot_app(
             "primary_value": primary_value,
             "unit": unit,
             "metrics": metrics,
-            "sql": active_sql,
+            "sql": formatted_sql,
             "sql_repaired": sql_repaired,
             "referenced_tables": referenced_tables,
             "rows": exec_res.rows[:20],
