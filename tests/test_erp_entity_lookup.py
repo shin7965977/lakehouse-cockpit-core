@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from api.erp_copilot import LLMReply, _judge_faithfulness
+from api.erp_copilot import LLMReply, _judge_faithfulness, _judge_faithfulness_and_logic
 from services.erp_entity_lookup import (
     CachedERPEntityLookup,
     EntityRecord,
@@ -106,3 +106,36 @@ def test_faithfulness_judge_receives_up_to_20_rows_not_truncated_at_8() -> None:
     assert res["passed"] is True
     assert len(captured_payload["sql_rows"]) == 12
     assert captured_payload["sql_rows"][-1]["account"] == "acc_12"
+
+
+def test_unified_judge_catches_business_logic_contamination_in_single_call() -> None:
+    calls = {"count": 0}
+
+    class _LogicFlaggingLLM:
+        def generate(self, system_prompt: str, user_prompt: str, *, json_mode: bool = False) -> LLMReply:
+            calls["count"] += 1
+            return LLMReply(
+                text=json.dumps(
+                    {
+                        "faithful": True,
+                        "reason": "Numbers match SQL rows.",
+                        "logic_ok": False,
+                        "logic_reason": "Rows contain income tax (4110) inside operating revenue query.",
+                    }
+                )
+            )
+
+    faith, logic = _judge_faithfulness_and_logic(
+        _LogicFlaggingLLM(),
+        question="營業收入有哪些項目？",
+        sql="SELECT account_name, signed_pl_amount FROM mart_executive_monthly_pl WHERE account_number LIKE '4%'",
+        rows=[{"account_name": "所得稅費用(4110)", "signed_pl_amount": 5792.0}],
+        primary_value=5792.0,
+        unit="TWD",
+        metrics=[],
+        answer="包含所得稅費用 5792.0 TWD。",
+    )
+    assert calls["count"] == 1
+    assert faith["passed"] is True
+    assert logic["passed"] is False
+    assert "4110" in logic["reason"]

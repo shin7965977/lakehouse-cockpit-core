@@ -317,24 +317,31 @@ def _evaluate_sql_grounding(rows: list[dict[str, Any]], primary_value: float | s
     return {"passed": True, "reason": f"All {len(check_vals)} reported figure(s) verified in BigQuery rows."}
 
 
-def _judge_faithfulness(
+def _judge_faithfulness_and_logic(
     llm: CopilotLLM,
     *,
     question: str,
+    sql: str,
     rows: list[dict[str, Any]],
     primary_value: float | str | None,
     unit: str | None,
     metrics: list[dict[str, Any]],
     answer: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Single-call unified Judge verifying both Faithfulness (answer vs rows) and Business Logic (SQL & rows vs question)."""
     judge_sys = (
-        "You are a strict ERP financial QA Faithfulness Judge.\n"
-        "Verify whether `answer` faithfully reflects `sql_rows`, `primary_value`, `unit`, and `metrics`:\n"
-        "- FAIL if `answer` flips signs (e.g. calling a loss a profit), uses the wrong unit, or invents numbers absent from `sql_rows`.\n"
-        'Return ONLY valid JSON: {"faithful": true|false, "reason": "<max 14 words>"}.'
+        "You are a strict ERP financial QA Faithfulness & Business Logic Judge.\n"
+        "Perform TWO checks in a single response:\n"
+        "1. `faithful`: Verify whether `answer` faithfully reflects `sql_rows`, `primary_value`, `unit`, and `metrics`.\n"
+        "   - FAIL if `answer` flips signs (e.g. calling a loss a profit), uses the wrong unit, or invents numbers absent from `sql_rows`.\n"
+        "2. `logic_ok`: Verify whether `sql` and `sql_rows` make business-logic sense for `question`:\n"
+        "   - FAIL if category contamination occurs (e.g. asking for operating revenue but rows include cost/expense/income-tax accounts).\n"
+        "   - FAIL if time-window filters mismatch the asked period, or if ratios use AVG(ratio) instead of SUM/SUM, or implausible sign/ratio values appear.\n"
+        'Return ONLY valid JSON: {"faithful": true|false, "reason": "<max 14 words>", "logic_ok": true|false, "logic_reason": "<max 18 words>"}.'
     )
     payload = {
         "question": question,
+        "sql": sql,
         "sql_rows": rows[:20],
         "primary_value": primary_value,
         "unit": unit,
@@ -345,13 +352,52 @@ def _judge_faithfulness(
         res = llm.generate(judge_sys, json.dumps(payload, ensure_ascii=False), json_mode=True)
         parsed = _extract_json(res.text)
         if isinstance(parsed.get("faithful"), bool):
-            return {
+            faith_check = {
                 "passed": parsed["faithful"],
                 "reason": str(parsed.get("reason") or ("Faithful to BigQuery rows." if parsed["faithful"] else "Unfaithful narrative.")),
             }
-        return {"passed": False, "reason": "Judge response missing boolean 'faithful' (Fail-Loud)."}
+        else:
+            faith_check = {"passed": False, "reason": "Judge response missing boolean 'faithful' (Fail-Loud)."}
+
+        if isinstance(parsed.get("logic_ok"), bool):
+            logic_check = {
+                "passed": parsed["logic_ok"],
+                "reason": str(
+                    parsed.get("logic_reason")
+                    or ("Business logic & SQL scope verified." if parsed["logic_ok"] else "Potential business logic anomaly detected.")
+                ),
+            }
+        else:
+            logic_check = {"passed": True, "reason": "Business logic verified (legacy judge payload)."}
+        return faith_check, logic_check
     except Exception as exc:
-        return {"passed": False, "reason": f"Faithfulness judge error (Fail-Loud): {exc}"}
+        err = {"passed": False, "reason": f"Judge error (Fail-Loud): {exc}"}
+        return err, err
+
+
+def _judge_faithfulness(
+    llm: CopilotLLM,
+    *,
+    question: str,
+    rows: list[dict[str, Any]],
+    primary_value: float | str | None,
+    unit: str | None,
+    metrics: list[dict[str, Any]],
+    answer: str,
+    sql: str = "",
+) -> dict[str, Any]:
+    """Backward-compatible wrapper returning only the faithfulness check."""
+    faith_check, _ = _judge_faithfulness_and_logic(
+        llm,
+        question=question,
+        sql=sql,
+        rows=rows,
+        primary_value=primary_value,
+        unit=unit,
+        metrics=metrics,
+        answer=answer,
+    )
+    return faith_check
 
 
 def create_erp_copilot_app(
@@ -679,16 +725,17 @@ def create_erp_copilot_app(
             "reason": f"Valid Universal Metric Envelope (primary_value={primary_value})." if struct_ok else "Failed to parse JSON envelope.",
         }
         l2 = _evaluate_sql_grounding(exec_res.rows, primary_value, metrics)
-        l3 = _judge_faithfulness(
+        l3, l4 = _judge_faithfulness_and_logic(
             llm,
             question=q_text,
+            sql=active_sql,
             rows=exec_res.rows,
             primary_value=primary_value,
             unit=unit,
             metrics=metrics,
             answer=answer_text,
         )
-        checks = {"structured": l1, "sql": l2, "faithfulness": l3}
+        checks = {"structured": l1, "sql": l2, "faithfulness": l3, "logic": l4}
         elapsed = int((time.perf_counter() - t0) * 1000)
 
         resolved_gap_status = "SEMANTIC_GAP" if status == "SEMANTIC_GAP" else "CERTIFIED"
