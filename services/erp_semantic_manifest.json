@@ -1,7 +1,10 @@
 {
-  "manifest_version": "4.2.0",
+  "manifest_version": "4.3.0",
   "project_id": "yubon-erp",
   "location": "asia-southeast1",
+  "business_rules": [
+    "In erp_gold.mart_executive_monthly_pl, ALWAYS filter revenue/COGS/expenses using exact `pl_section` values from Resolved Entity & Dimension Hints (e.g. `pl_section = 'Operating Revenue'` for operating revenue). NEVER guess with `account_number LIKE '4%'` because 45xx are cost accounts and 4110 is income tax."
+  ],
   "table_owners": {
     "erp_gold.mart_executive_monthly_pl": "finance-analytics@yubon.erp",
     "erp_gold.mart_sales_customer_performance": "sales-ops@yubon.erp",

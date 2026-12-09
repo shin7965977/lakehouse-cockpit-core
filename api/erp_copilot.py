@@ -24,6 +24,11 @@ from services.erp_bigquery_catalog import (
     build_erp_semantic_manifest,
     validate_erp_bigquery_sql,
 )
+from services.erp_entity_lookup import (
+    CachedERPEntityLookup,
+    GeminiEmbedder,
+    load_erp_entities_from_bigquery,
+)
 from services.erp_governance_v2 import (
     BITarget,
     DEMO_ERP_USERS,
@@ -243,6 +248,7 @@ def _build_stage1_prompt(manifest: dict[str, Any], tenant_id: int) -> str:
         "3. BigQuery Standard SQL Rules:\n"
         "   - Use backticked full table names.\n"
         "   - NEVER nest aggregate functions (e.g. `SUM(SUM(...))` or `AVG(COUNT(...))` is illegal in BigQuery). Use a `WITH` CTE for multi-stage aggregations.\n"
+        "   - Use exact dimension/entity string values from `resolved_entity_hints` in the user payload and strictly follow `business_rules` in the manifest (e.g. filter `pl_section = 'Operating Revenue'` instead of `account_number LIKE '4%'`).\n"
         "   - Compute ALL requested totals, ratios, or percentages directly in SQL (using `SAFE_DIVIDE(...)`, `SUM(...) OVER()`, or CTEs) so the answer layer never does mental math.\n"
         "4. Gap Taxonomy (pick status carefully):\n"
         "   - `SOURCE_GAP`: requested domain/columns do NOT exist in any of the 7 certified tables (e.g., HR payroll, inventory stockouts, ad spend). Set `sql=null`.\n"
@@ -329,10 +335,10 @@ def _judge_faithfulness(
     )
     payload = {
         "question": question,
-        "sql_rows": rows[:8],
+        "sql_rows": rows[:20],
         "primary_value": primary_value,
         "unit": unit,
-        "metrics": metrics[:6],
+        "metrics": metrics[:10],
         "answer": answer,
     }
     try:
@@ -353,6 +359,7 @@ def create_erp_copilot_app(
     llm_client: CopilotLLM | None = None,
     bq_adapter: BigQueryAdapter | None = None,
     handoff_secret: str | None = None,
+    entity_lookup: CachedERPEntityLookup | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="Yubon ERP Stage 4 — AI Copilot Control Plane & Governance Workbench",
@@ -361,6 +368,7 @@ def create_erp_copilot_app(
     app.state.llm_client = llm_client
     app.state.bq_adapter = bq_adapter or BigQueryAdapter()
     app.state.handoff_secret = handoff_secret
+    app.state.entity_lookup = entity_lookup
 
     extra_origins = [o.strip() for o in os.getenv("ERP_CORS_ORIGINS", "").split(",") if o.strip()]
     allow_origins = list(
@@ -392,6 +400,20 @@ def create_erp_copilot_app(
             return GeminiCopilotLLM()
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    def _get_entity_lookup() -> CachedERPEntityLookup:
+        if app.state.entity_lookup is None:
+            def _embedder_factory():
+                return GeminiEmbedder() if os.getenv("GEMINI_API_KEY", "").strip() else None
+
+            app.state.entity_lookup = CachedERPEntityLookup(
+                loader=lambda tid: load_erp_entities_from_bigquery(
+                    app.state.bq_adapter, manifest["project_id"], tid
+                ),
+                embedder_factory=_embedder_factory,
+                ttl_seconds=900,
+            )
+        return app.state.entity_lookup
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -442,6 +464,12 @@ def create_erp_copilot_app(
 
         llm = _get_llm()
         recent_history = [h.model_dump() for h in payload.history[-6:]]  # Up to 3 user/assistant turns
+        try:
+            entity_hints = _get_entity_lookup().build_prompt_hints(
+                q_text, tenant_id=effective_tenant_id, top_k=8
+            )
+        except Exception as exc:
+            entity_hints = {"mode": "error", "error": str(exc), "low_cardinality_dimensions": {}, "matched_entities": []}
         s1_sys = _build_stage1_prompt(manifest, effective_tenant_id)
         s1_user = json.dumps(
             {
@@ -450,6 +478,7 @@ def create_erp_copilot_app(
                 "user_department": identity.department,
                 "page": payload.context.page,
                 "active_filters": payload.context.active_filters,
+                "resolved_entity_hints": entity_hints,
                 "recent_history": recent_history,
             },
             ensure_ascii=False,
