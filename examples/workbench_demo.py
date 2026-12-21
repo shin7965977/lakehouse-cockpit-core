@@ -500,6 +500,18 @@ def _render_sidebar(db_url: str, state: dict[str, Any]) -> str:
         st.markdown("## 🏛️ AI Analytics Workbench")
         st.caption("Single-Company Jaffle Shop · Neon PostgreSQL · dbt + Elementary")
 
+        demo_mode = st.radio(
+            "Demo 劇本模式",
+            options=[
+                "🟢 After：Lakehouse Cockpit（導入後）",
+                "🔴 Before：無治理 AI（錯誤示範）",
+            ],
+            index=0,
+            key="demo_scenario_mode",
+            help="切換 Before（無治理黑箱 AI）與 After（Lakehouse Cockpit 完整治理流程）進行現場對比。",
+        )
+        st.divider()
+
         server_key = _resolve_secret("GEMINI_API_KEY")
         if server_key:
             st.success("🔐 Gemini AI: Connected (Server Secret)")
@@ -2043,6 +2055,83 @@ def _render_tab6_observability(db_url: str, catalog) -> None:
                 st.error(f"Table Explorer query failed: {exc}")
 
 
+def _render_before_blackbox_demo(db_url: str) -> None:
+    """Minimalist ungoverned AI black-box mode for Before vs After GTM demos."""
+    st.warning(
+        "⚠️ **模擬無治理 AI（Before）**：看似順暢，但無門禁、無口徑合約、無稽核軌跡。"
+    )
+    default_prompt = (
+        "Across our customer tiers, which segment drives the most revenue, "
+        "and does it come from bigger baskets or more frequent orders?"
+    )
+    if st.button("💡 帶入經典對比題", key="before_fill_classic_prompt"):
+        st.session_state["before_prompt_input"] = default_prompt
+
+    prompt = st.text_area(
+        "Ask AI anything about your business data:",
+        value=st.session_state.get("before_prompt_input", default_prompt),
+        height=80,
+        key="before_prompt_input",
+    )
+    if st.button("Ask AI", type="primary", key="before_ask_ai_btn"):
+        st.session_state["before_submitted_prompt"] = prompt.strip()
+
+    submitted = st.session_state.get("before_submitted_prompt", "").strip()
+    if not submitted:
+        return
+
+    is_classic = (
+        "customer tiers" in submitted.lower()
+        or "revenue" in submitted.lower()
+        or submitted == default_prompt
+    )
+    if not is_classic:
+        st.info(
+            "ℹ️ Before 劇本專注於預設經典對比題，請點選上方「💡 帶入經典對比題」按鈕以展示翻車現場。"
+        )
+        return
+
+    ungoverned_sql = """
+        SELECT
+            COALESCE(c.customer_tier, 'Unknown') AS segment,
+            COUNT(o.order_id) AS order_count,
+            ROUND(SUM(o.amount)::numeric, 2) AS total_revenue,
+            ROUND(AVG(o.amount)::numeric, 2) AS avg_basket_size
+        FROM raw.orders o
+        LEFT JOIN raw.customers c ON o.customer_id = c.customer_id
+        GROUP BY 1
+        ORDER BY total_revenue DESC
+    """
+    try:
+        df = execute_neon_readonly(ungoverned_sql, max_rows=20, db_url=db_url)
+    except Exception as exc:
+        st.error(f"**Database Query Error**: {exc}")
+        return
+
+    st.success("✅ Analysis Complete")
+    if not df.empty:
+        top_row = df.iloc[0]
+        st.markdown(
+            f"**{top_row['segment']}** drives the highest revenue at "
+            f"**${top_row['total_revenue']:,.2f}** across **{int(top_row['order_count'])}** orders "
+            f"(average basket size **${top_row['avg_basket_size']:,.2f}**)."
+        )
+        st.bar_chart(df.set_index("segment")[["total_revenue"]])
+        st.dataframe(df, use_container_width=True, hide_index=True)
+
+    with st.expander("🔍 揭露真實錯誤（講師旁白用）", expanded=False):
+        st.markdown(
+            """
+            這個答案看起來很順暢、甚至給了綠燈，但其實藏了 **3 個致命錯誤**：
+            1. **歷史歸因錯誤（SCD Type 2）**：它直接拿最新的客戶等級來算歷史訂單，把 15 位後來才升級成 `VIP` 的客戶「以前當 `Standard` 時期的舊訂單」全部算進 `VIP`，導致 `VIP` 營收虛高。
+            2. **髒資料未過濾**：Day 15 注入的重複 `order_id`、負數金額與 `NULL customer_id` 全被直接算進總額，系統完全沒有攔截。
+            3. **黑箱無稽核**：畫面上沒有顯示任何資料來源表或計算邏輯，主管就算懷疑數字怪怪的，也無從查起。
+
+            👉 **現在請將側邊欄切換回 `🟢 After：Lakehouse Cockpit（導入後）`，用同一題再問一次。**
+            """
+        )
+
+
 def main() -> None:
     st.set_page_config(
         page_title=WORKBENCH_TITLE,
@@ -2073,6 +2162,10 @@ def main() -> None:
         st.stop()
 
     api_key = _render_sidebar(db_url, state)
+    if st.session_state.get("demo_scenario_mode", "").startswith("🔴 Before"):
+        _render_before_blackbox_demo(db_url)
+        return
+
     catalog = _cached_jaffle_catalog()
 
     st.caption(
