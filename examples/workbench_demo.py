@@ -2060,20 +2060,17 @@ def _render_before_blackbox_demo(db_url: str) -> None:
     st.warning(
         "⚠️ **模擬無治理 AI（Before）**：看似順暢，但無門禁、無口徑合約、無稽核軌跡。"
     )
-    default_prompt = (
-        "Across our customer tiers, which segment drives the most revenue, "
-        "and does it come from bigger baskets or more frequent orders?"
-    )
+    default_prompt = "各客戶等級（Customer Tier）中，哪一個客群貢獻最多營收？主要來自較高的客單價還是較高的下單頻率？"
     if st.button("💡 帶入經典對比題", key="before_fill_classic_prompt"):
         st.session_state["before_prompt_input"] = default_prompt
 
     prompt = st.text_area(
-        "Ask AI anything about your business data:",
+        "向 AI 詢問任何商業數據問題：",
         value=st.session_state.get("before_prompt_input", default_prompt),
         height=80,
         key="before_prompt_input",
     )
-    if st.button("Ask AI", type="primary", key="before_ask_ai_btn"):
+    if st.button("詢問 AI", type="primary", key="before_ask_ai_btn"):
         st.session_state["before_submitted_prompt"] = prompt.strip()
 
     submitted = st.session_state.get("before_submitted_prompt", "").strip()
@@ -2081,7 +2078,9 @@ def _render_before_blackbox_demo(db_url: str) -> None:
         return
 
     is_classic = (
-        "customer tiers" in submitted.lower()
+        "客戶等級" in submitted
+        or "營收" in submitted
+        or "customer tier" in submitted.lower()
         or "revenue" in submitted.lower()
         or submitted == default_prompt
     )
@@ -2097,24 +2096,23 @@ def _render_before_blackbox_demo(db_url: str) -> None:
             COUNT(o.order_id) AS order_count,
             ROUND(SUM(o.amount)::numeric, 2) AS total_revenue,
             ROUND(AVG(o.amount)::numeric, 2) AS avg_basket_size
-        FROM raw.orders o
-        LEFT JOIN raw.customers c ON o.customer_id = c.customer_id
+        FROM raw.raw_orders o
+        LEFT JOIN raw.raw_customers c ON o.customer_id = c.customer_id
         GROUP BY 1
         ORDER BY total_revenue DESC
     """
     try:
         df = execute_neon_readonly(ungoverned_sql, max_rows=20, db_url=db_url)
     except Exception as exc:
-        st.error(f"**Database Query Error**: {exc}")
+        st.error(f"**資料庫查詢錯誤**：{exc}")
         return
 
-    st.success("✅ Analysis Complete")
+    st.success("✅ 分析完成")
     if not df.empty:
         top_row = df.iloc[0]
         st.markdown(
-            f"**{top_row['segment']}** drives the highest revenue at "
-            f"**${top_row['total_revenue']:,.2f}** across **{int(top_row['order_count'])}** orders "
-            f"(average basket size **${top_row['avg_basket_size']:,.2f}**)."
+            f"**{top_row['segment']}** 客群貢獻了最高營收，達 **${top_row['total_revenue']:,.2f}**，"
+            f"共 **{int(top_row['order_count'])}** 筆訂單（平均客單價 **${top_row['avg_basket_size']:,.2f}**）。"
         )
         st.bar_chart(df.set_index("segment")[["total_revenue"]])
         st.dataframe(df, use_container_width=True, hide_index=True)
