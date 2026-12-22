@@ -2055,6 +2055,19 @@ def _render_tab6_observability(db_url: str, catalog) -> None:
                 st.error(f"Table Explorer query failed: {exc}")
 
 
+BEFORE_UNGOVERNED_SQL = """
+    SELECT
+        COALESCE(c.customer_tier, 'Unknown') AS segment,
+        COUNT(o.order_id) AS order_count,
+        ROUND(SUM(o.order_total)::numeric, 2) AS total_revenue,
+        ROUND(AVG(o.order_total)::numeric, 2) AS avg_basket_size
+    FROM raw.raw_orders o
+    LEFT JOIN raw.raw_customers c ON o.customer_id = c.customer_id
+    GROUP BY 1
+    ORDER BY total_revenue DESC
+"""
+
+
 def _render_before_blackbox_demo(db_url: str) -> None:
     """Minimalist ungoverned AI black-box mode for Before vs After GTM demos."""
     st.warning(
@@ -2093,30 +2106,21 @@ def _render_before_blackbox_demo(db_url: str) -> None:
         )
         return
 
-    ungoverned_sql = """
-        SELECT
-            COALESCE(c.customer_tier, 'Unknown') AS segment,
-            COUNT(o.order_id) AS order_count,
-            ROUND(SUM(o.amount)::numeric, 2) AS total_revenue,
-            ROUND(AVG(o.amount)::numeric, 2) AS avg_basket_size
-        FROM raw.raw_orders o
-        LEFT JOIN raw.raw_customers c ON o.customer_id = c.customer_id
-        GROUP BY 1
-        ORDER BY total_revenue DESC
-    """
     try:
-        df = execute_neon_readonly(ungoverned_sql, max_rows=20, db_url=db_url)
+        df = execute_neon_readonly(BEFORE_UNGOVERNED_SQL, max_rows=20, db_url=db_url)
     except Exception as exc:
         st.error(f"**Database Query Error**: {exc}")
         return
 
     st.success("✅ Analysis Complete")
     if not df.empty:
+        df["total_revenue"] = df["total_revenue"].astype(float)
+        df["avg_basket_size"] = df["avg_basket_size"].astype(float)
         top_row = df.iloc[0]
         st.markdown(
             f"**{top_row['segment']}** drives the highest revenue at "
-            f"**${top_row['total_revenue']:,.2f}** across **{int(top_row['order_count'])}** orders "
-            f"(average basket size **${top_row['avg_basket_size']:,.2f}**)."
+            f"**${float(top_row['total_revenue']):,.2f}** across **{int(top_row['order_count'])}** orders "
+            f"(average basket size **${float(top_row['avg_basket_size']):,.2f}**)."
         )
         st.bar_chart(df.set_index("segment")[["total_revenue"]])
         st.dataframe(df, use_container_width=True, hide_index=True)
