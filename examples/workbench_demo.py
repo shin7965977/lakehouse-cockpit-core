@@ -501,14 +501,14 @@ def _render_sidebar(db_url: str, state: dict[str, Any]) -> str:
         st.caption("Single-Company Jaffle Shop · Neon PostgreSQL · dbt + Elementary")
 
         demo_mode = st.radio(
-            "Demo 劇本模式",
+            "Demo Scenario Mode",
             options=[
-                "🟢 After：Lakehouse Cockpit（導入後）",
-                "🔴 Before：無治理 AI（錯誤示範）",
+                "🟢 After: Lakehouse Cockpit (Governed)",
+                "🔴 Before: Ungoverned AI (Failure Demo)",
             ],
             index=0,
             key="demo_scenario_mode",
-            help="切換 Before（無治理黑箱 AI）與 After（Lakehouse Cockpit 完整治理流程）進行現場對比。",
+            help="Switch between Before (ungoverned black-box AI) and After (Lakehouse Cockpit full governance workflow).",
         )
         st.divider()
 
@@ -2058,19 +2058,23 @@ def _render_tab6_observability(db_url: str, catalog) -> None:
 def _render_before_blackbox_demo(db_url: str) -> None:
     """Minimalist ungoverned AI black-box mode for Before vs After GTM demos."""
     st.warning(
-        "⚠️ **模擬無治理 AI（Before）**：看似順暢，但無門禁、無口徑合約、無稽核軌跡。"
+        "⚠️ **Simulated Ungoverned AI (Before)**: Looks smooth and confident, "
+        "but has no security gate, no data contracts, and no audit trail."
     )
-    default_prompt = "各客戶等級（Customer Tier）中，哪一個客群貢獻最多營收？主要來自較高的客單價還是較高的下單頻率？"
-    if st.button("💡 帶入經典對比題", key="before_fill_classic_prompt"):
+    default_prompt = (
+        "Across our customer tiers, which segment drives the most revenue, "
+        "and does it come from bigger baskets or more frequent orders?"
+    )
+    if st.button("💡 Load Classic Comparison Prompt", key="before_fill_classic_prompt"):
         st.session_state["before_prompt_input"] = default_prompt
 
     prompt = st.text_area(
-        "向 AI 詢問任何商業數據問題：",
+        "Ask AI anything about your business data:",
         value=st.session_state.get("before_prompt_input", default_prompt),
         height=80,
         key="before_prompt_input",
     )
-    if st.button("詢問 AI", type="primary", key="before_ask_ai_btn"):
+    if st.button("Ask AI", type="primary", key="before_ask_ai_btn"):
         st.session_state["before_submitted_prompt"] = prompt.strip()
 
     submitted = st.session_state.get("before_submitted_prompt", "").strip()
@@ -2078,15 +2082,14 @@ def _render_before_blackbox_demo(db_url: str) -> None:
         return
 
     is_classic = (
-        "客戶等級" in submitted
-        or "營收" in submitted
-        or "customer tier" in submitted.lower()
+        "customer tiers" in submitted.lower()
         or "revenue" in submitted.lower()
         or submitted == default_prompt
     )
     if not is_classic:
         st.info(
-            "ℹ️ Before 劇本專注於預設經典對比題，請點選上方「💡 帶入經典對比題」按鈕以展示翻車現場。"
+            "ℹ️ The Before scenario focuses on the classic comparison prompt. "
+            "Click **💡 Load Classic Comparison Prompt** above to demonstrate the silent failure."
         )
         return
 
@@ -2104,28 +2107,29 @@ def _render_before_blackbox_demo(db_url: str) -> None:
     try:
         df = execute_neon_readonly(ungoverned_sql, max_rows=20, db_url=db_url)
     except Exception as exc:
-        st.error(f"**資料庫查詢錯誤**：{exc}")
+        st.error(f"**Database Query Error**: {exc}")
         return
 
-    st.success("✅ 分析完成")
+    st.success("✅ Analysis Complete")
     if not df.empty:
         top_row = df.iloc[0]
         st.markdown(
-            f"**{top_row['segment']}** 客群貢獻了最高營收，達 **${top_row['total_revenue']:,.2f}**，"
-            f"共 **{int(top_row['order_count'])}** 筆訂單（平均客單價 **${top_row['avg_basket_size']:,.2f}**）。"
+            f"**{top_row['segment']}** drives the highest revenue at "
+            f"**${top_row['total_revenue']:,.2f}** across **{int(top_row['order_count'])}** orders "
+            f"(average basket size **${top_row['avg_basket_size']:,.2f}**)."
         )
         st.bar_chart(df.set_index("segment")[["total_revenue"]])
         st.dataframe(df, use_container_width=True, hide_index=True)
 
-    with st.expander("🔍 揭露真實錯誤（講師旁白用）", expanded=False):
+    with st.expander("🔍 Reveal Hidden Errors (Presenter Notes)", expanded=False):
         st.markdown(
             """
-            這個答案看起來很順暢、甚至給了綠燈，但其實藏了 **3 個致命錯誤**：
-            1. **歷史歸因錯誤（SCD Type 2）**：它直接拿最新的客戶等級來算歷史訂單，把 15 位後來才升級成 `VIP` 的客戶「以前當 `Standard` 時期的舊訂單」全部算進 `VIP`，導致 `VIP` 營收虛高。
-            2. **髒資料未過濾**：Day 15 注入的重複 `order_id`、負數金額與 `NULL customer_id` 全被直接算進總額，系統完全沒有攔截。
-            3. **黑箱無稽核**：畫面上沒有顯示任何資料來源表或計算邏輯，主管就算懷疑數字怪怪的，也無從查起。
+            This answer looks clean and even shows a green status, but it hides **3 critical failures**:
+            1. **Broken Historical Attribution (SCD Type 2)**: It joins against the *latest* customer tier, attributing historical `Standard`-era orders from the 15 upgraded customers to `VIP`—artificially inflating `VIP` revenue.
+            2. **Unfiltered Dirty Data**: Day 15's duplicate `order_id`s, negative amounts, and `NULL customer_id` rows were silently included in the totals with zero warnings.
+            3. **Black-Box Without Audit Trail**: No source tables, no SQL, and no contract checks are shown—executives have no way to verify where these numbers came from.
 
-            👉 **現在請將側邊欄切換回 `🟢 After：Lakehouse Cockpit（導入後）`，用同一題再問一次。**
+            👉 **Now switch the sidebar back to `🟢 After: Lakehouse Cockpit (Governed)` and ask the same question.**
             """
         )
 
