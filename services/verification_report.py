@@ -491,8 +491,10 @@ def build_verification_report(
 
     if error:
         block_reasons.append(f"Query execution failed: {error}")
-    if not ast_valid:
+    if not ast_valid or ast_status == "BLOCKED":
         block_reasons.append(f"Safety gate status is {ast_status}")
+    elif ast_status == "REQUIRES_AE_REVIEW":
+        review_reasons.append("Safety gate flagged this query for Analytics Engineer review")
     if row_count == 0 and not error:
         block_reasons.append("Query returned 0 rows (empty result)")
 

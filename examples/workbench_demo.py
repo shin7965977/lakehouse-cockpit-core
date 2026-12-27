@@ -2192,18 +2192,18 @@ def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> Non
     spec = st.session_state.get("active_spec")
     val = st.session_state.get("last_validation")
     sql = str(
-        st.session_state.get("last_executed_sql")
-        or st.session_state.get("sql_editor_text")
-        or (getattr(spec, "sql", "") if spec is not None else "")
+        (getattr(val, "executable_sql", "") if val is not None else "")
+        or st.session_state.get("editor_sql")
+        or (spec.compile_sql() if (spec is not None and hasattr(spec, "compile_sql")) else "")
     )
     question = str(
         st.session_state.get("last_user_question")
-        or (getattr(spec, "business_question", "") if spec is not None else "")
+        or (getattr(spec, "question", "") if spec is not None else "")
         or "Exploratory analytics query"
     )
     spec_hash = spec.compute_spec_hash()[:12] if (spec is not None and hasattr(spec, "compute_spec_hash")) else ""
     ast_status = getattr(val, "status", "VALID") if val is not None else "UNKNOWN"
-    ast_valid = ast_status == "VALID"
+    ast_valid = ast_status != "BLOCKED"
     fanout_risk = "DETECTED" if (val is not None and any("FANOUT" in str(c) for c in getattr(val, "reason_codes", []))) else "NONE"
     assumptions = list(getattr(spec, "assumptions", []) or []) if spec is not None else None
 

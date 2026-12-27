@@ -126,6 +126,19 @@ def test_blocked_on_ast_failure_zero_rows_or_dirty_data() -> None:
     assert dirty.status == "BLOCKED_DO_NOT_USE"
 
 
+def test_review_recommended_when_requires_ae_review() -> None:
+    report = build_verification_report(
+        question="Across our customer tiers, which segment drives the most revenue?",
+        sql=DAY0_GOLD_SQL,
+        preview_df=_day0_preview_df(),
+        ast_valid=True,
+        ast_status="REQUIRES_AE_REVIEW",
+        reconciliation=_day0_reconciliation(),
+    )
+    assert report.status == "REVIEW_RECOMMENDED"
+    assert "Analytics Engineer review" in report.status_reason
+
+
 def test_exports_and_html_xss_escaping() -> None:
     report = build_verification_report(
         question="<script>alert(1)</script> Revenue by tier?",
