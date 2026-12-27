@@ -76,13 +76,28 @@ from services.warehouse_adapters import ExecutionResult, WarehouseAdapter, Wareh
 
 WORKBENCH_TITLE = "AI Analytics Workbench & Data Governance Lab POC"
 MAX_LLM_CALLS_PER_SESSION = 20
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-GEMINI_MODEL_OPTIONS = (
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
+DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
+_ENV_FALLBACK_MODELS = tuple(
+    m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()
+)
+GEMINI_MODEL_OPTIONS = tuple(
+    dict.fromkeys(
+        (
+            DEFAULT_GEMINI_MODEL,
+            *(
+                _ENV_FALLBACK_MODELS
+                or (
+                    "gemini-flash-latest",
+                    "gemini-flash-lite-latest",
+                    "gemini-3.8-flash",
+                    "gemini-3.7-flash",
+                    "gemini-3.6-flash",
+                    "gemini-3.5-flash",
+                    "gemini-3.5-flash-lite",
+                )
+            ),
+        )
+    )
 )
 ELEMENTARY_REPORT_PATH = ROOT / "examples" / "demo_artifacts" / "elementary_report.html"
 DBT_DOCS_STATIC_PATH = ROOT / "examples" / "demo_artifacts" / "dbt_docs_static.html"
@@ -500,6 +515,18 @@ def _render_sidebar(db_url: str, state: dict[str, Any]) -> str:
         st.markdown("## 🏛️ AI Analytics Workbench")
         st.caption("Single-Company Jaffle Shop · Neon PostgreSQL · dbt + Elementary")
 
+        demo_mode = st.radio(
+            "Demo Scenario Mode",
+            options=[
+                "🟢 After: Lakehouse Cockpit (Governed)",
+                "🔴 Before: Ungoverned AI (Failure Demo)",
+            ],
+            index=0,
+            key="demo_scenario_mode",
+            help="Switch between Before (ungoverned black-box AI) and After (Lakehouse Cockpit full governance workflow).",
+        )
+        st.divider()
+
         server_key = _resolve_secret("GEMINI_API_KEY")
         if server_key:
             st.success("🔐 Gemini AI: Connected (Server Secret)")
@@ -511,18 +538,20 @@ def _render_sidebar(db_url: str, state: dict[str, Any]) -> str:
                 type="password",
                 help="Optional for deterministic Labs (Tab 1, AST Gate, Tab 3-6). Required for live AI chat in Tab 2.",
             )
+        current_model = st.session_state.get("selected_gemini_model", DEFAULT_GEMINI_MODEL)
+        if current_model not in GEMINI_MODEL_OPTIONS:
+            current_model = DEFAULT_GEMINI_MODEL
         selected_model = st.selectbox(
             "Primary LLM Model (auto-failover on 503/429)",
             options=list(GEMINI_MODEL_OPTIONS),
-            index=list(GEMINI_MODEL_OPTIONS).index(
-                st.session_state.get("selected_gemini_model", DEFAULT_GEMINI_MODEL)
-            ),
-            help="Uses the selected model first; on transient Google 503/429 rate limits, automatically cascades through 3.8 -> 3.7 -> 3.6 -> 3.5 -> 3.5-flash-lite (all logged in Langfuse).",
+            index=list(GEMINI_MODEL_OPTIONS).index(current_model),
+            help="Defaults to dynamic alias (`gemini-flash-latest`) or `GEMINI_MODEL` env var. On transient 503/429 rate limits, cascades through the remaining models (logged in Langfuse).",
         )
         st.session_state["selected_gemini_model"] = selected_model
+        failover_preview = " → ".join(GEMINI_MODEL_OPTIONS[:4])
         st.caption(
             f"Session LLM quota: **{st.session_state['llm_calls']} / {MAX_LLM_CALLS_PER_SESSION}** · "
-            f"Failover: `3.8 → 3.7 → 3.6 → 3.5 → lite`"
+            f"Failover: `{failover_preview}`"
         )
         lf_st = _cached_langfuse_status(
             bool(_resolve_secret("LANGFUSE_PUBLIC_KEY")),
@@ -1502,9 +1531,10 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                     with st.expander("View SQL Diff (vs. prior QuerySpec)", expanded=True):
                         st.code(val.sql_diff, language="diff")
 
-        # Live Preview + 1-Click Promote to Build!
+        # Live Preview + BA Verification Report + 1-Click Promote to Build!
         preview_df = st.session_state.get("last_preview_df")
         if isinstance(preview_df, pd.DataFrame) and not preview_df.empty:
+            _render_ba_verification_report(db_url, preview_df)
             with st.container(border=True):
                 pl, pr = st.columns([2.5, 1.5])
                 pl.caption(f"Provenance: `neon_postgres_readonly` (postgres) · **{len(preview_df)} rows**")
@@ -2043,6 +2073,200 @@ def _render_tab6_observability(db_url: str, catalog) -> None:
                 st.error(f"Table Explorer query failed: {exc}")
 
 
+BEFORE_UNGOVERNED_SQL = """
+    SELECT
+        COALESCE(c.customer_tier, 'Unknown') AS segment,
+        COUNT(o.order_id) AS order_count,
+        ROUND(SUM(o.order_total)::numeric, 2) AS total_revenue,
+        ROUND(AVG(o.order_total)::numeric, 2) AS avg_basket_size
+    FROM raw.raw_orders o
+    LEFT JOIN raw.raw_customers c ON o.customer_id = c.customer_id
+    GROUP BY 1
+    ORDER BY total_revenue DESC
+"""
+
+
+def _render_before_blackbox_demo(db_url: str) -> None:
+    """Minimalist ungoverned AI black-box mode for Before vs After GTM demos."""
+    st.warning(
+        "⚠️ **Simulated Ungoverned AI (Before)**: Looks smooth and confident, "
+        "but has no security gate, no data contracts, and no audit trail."
+    )
+    default_prompt = (
+        "Across our customer tiers, which segment drives the most revenue, "
+        "and does it come from bigger baskets or more frequent orders?"
+    )
+    if st.button("💡 Load Classic Comparison Prompt", key="before_fill_classic_prompt"):
+        st.session_state["before_prompt_input"] = default_prompt
+
+    prompt = st.text_area(
+        "Ask AI anything about your business data:",
+        value=st.session_state.get("before_prompt_input", default_prompt),
+        height=80,
+        key="before_prompt_input",
+    )
+    if st.button("Ask AI", type="primary", key="before_ask_ai_btn"):
+        st.session_state["before_submitted_prompt"] = prompt.strip()
+
+    submitted = st.session_state.get("before_submitted_prompt", "").strip()
+    if not submitted:
+        return
+
+    is_classic = (
+        "customer tiers" in submitted.lower()
+        or "revenue" in submitted.lower()
+        or submitted == default_prompt
+    )
+    if not is_classic:
+        st.info(
+            "ℹ️ The Before scenario focuses on the classic comparison prompt. "
+            "Click **💡 Load Classic Comparison Prompt** above to demonstrate the silent failure."
+        )
+        return
+
+    try:
+        df = execute_neon_readonly(BEFORE_UNGOVERNED_SQL, max_rows=20, db_url=db_url)
+    except Exception as exc:
+        st.error(f"**Database Query Error**: {exc}")
+        return
+
+    st.success("✅ Analysis Complete")
+    if not df.empty:
+        df["total_revenue"] = df["total_revenue"].astype(float)
+        df["avg_basket_size"] = df["avg_basket_size"].astype(float)
+        top_row = df.iloc[0]
+        st.markdown(
+            f"**{top_row['segment']}** drives the highest revenue at "
+            f"**${float(top_row['total_revenue']):,.2f}** across **{int(top_row['order_count'])}** orders "
+            f"(average basket size **${float(top_row['avg_basket_size']):,.2f}**)."
+        )
+        st.bar_chart(df.set_index("segment")[["total_revenue"]])
+        st.dataframe(df, use_container_width=True, hide_index=True)
+
+    with st.expander("🔍 Reveal Hidden Errors (Presenter Notes)", expanded=False):
+        st.markdown(
+            """
+            This answer looks clean and even shows a green status, but it hides **3 critical failures**:
+            1. **Broken Historical Attribution (SCD Type 2)**: It joins against the *latest* customer tier, attributing historical `Standard`-era orders from the 15 upgraded customers to `VIP`—artificially inflating `VIP` revenue.
+            2. **Unfiltered Dirty Data**: Day 15's duplicate `order_id`s, negative amounts, and `NULL customer_id` rows were silently included in the totals with zero warnings.
+            3. **Black-Box Without Audit Trail**: No source tables, no SQL, and no contract checks are shown—executives have no way to verify where these numbers came from.
+
+            👉 **Now switch the sidebar back to `🟢 After: Lakehouse Cockpit (Governed)` and ask the same question.**
+            """
+        )
+
+
+def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> None:
+    """Render the BA-first Verification Report card with static HTML/JSON exports."""
+    try:
+        from services.verification_report import (
+            build_verification_report,
+            fetch_revenue_reconciliation,
+        )
+    except (ImportError, ValueError):
+        from ..services.verification_report import (
+            build_verification_report,
+            fetch_revenue_reconciliation,
+        )
+
+    spec = st.session_state.get("active_spec")
+    val = st.session_state.get("last_validation")
+    sql = str(
+        st.session_state.get("last_executed_sql")
+        or st.session_state.get("sql_editor_text")
+        or (getattr(spec, "sql", "") if spec is not None else "")
+    )
+    question = str(
+        st.session_state.get("last_user_question")
+        or (getattr(spec, "business_question", "") if spec is not None else "")
+        or "Exploratory analytics query"
+    )
+    spec_hash = spec.compute_spec_hash()[:12] if (spec is not None and hasattr(spec, "compute_spec_hash")) else ""
+    ast_status = getattr(val, "status", "VALID") if val is not None else "UNKNOWN"
+    ast_valid = ast_status == "VALID"
+    fanout_risk = "DETECTED" if (val is not None and any("FANOUT" in str(c) for c in getattr(val, "reason_codes", []))) else "NONE"
+    assumptions = list(getattr(spec, "assumptions", []) or []) if spec is not None else None
+
+    cache_key = f"{spec_hash}:{len(preview_df)}:{hash(sql)}"
+    if st.session_state.get("vr_cache_key") != cache_key:
+        st.session_state["vr_reconciliation"] = fetch_revenue_reconciliation(
+            sql=sql,
+            db_url=db_url,
+            execute_fn=execute_neon_readonly,
+            preview_df=preview_df,
+        )
+        st.session_state["vr_cache_key"] = cache_key
+
+    report = build_verification_report(
+        question=question,
+        sql=sql,
+        preview_df=preview_df,
+        ast_valid=ast_valid,
+        ast_status=ast_status,
+        spec_hash=spec_hash,
+        fanout_risk=fanout_risk,
+        source_label="neon_postgres_readonly",
+        read_only_verified=True,
+        assumptions=assumptions,
+        reconciliation=st.session_state.get("vr_reconciliation"),
+    )
+
+    with st.container(border=True):
+        hdr_l, hdr_r1, hdr_r2 = st.columns([3.0, 1.0, 1.0])
+        hdr_l.markdown("#### Verification Report (BA View)")
+        hdr_r1.download_button(
+            "Download HTML",
+            data=report.to_html(),
+            file_name="verification_report.html",
+            mime="text/html",
+            use_container_width=True,
+            key="vr_dl_html",
+        )
+        hdr_r2.download_button(
+            "Download JSON",
+            data=report.to_json(),
+            file_name="verification_report.json",
+            mime="application/json",
+            use_container_width=True,
+            key="vr_dl_json",
+        )
+
+        banner_text = f"**{report.status_title}** — {report.status_reason}"
+        if report.status == "READY_FOR_DECISION":
+            st.success(f"🟢 {banner_text}")
+        elif report.status == "REVIEW_RECOMMENDED":
+            st.warning(f"🟡 {banner_text}")
+        else:
+            st.error(f"🔴 {banner_text}")
+
+        c1, c2, c3 = st.columns(3)
+        c1.markdown(f"**Data Source Chosen**\n\n{report.data_source_summary}")
+        c2.markdown(f"**Business Rule Applied**\n\n{report.business_rule_summary}")
+        c3.markdown(f"**Key Finding**\n\n{report.key_finding_summary}")
+
+        if report.alternative_interpretations:
+            st.info(
+                "**Other Possible Interpretations:** "
+                + " ".join(report.alternative_interpretations)
+            )
+
+        chk_cols = st.columns(max(1, len(report.checks)))
+        for col, chk in zip(chk_cols, report.checks):
+            col.metric(chk.label, chk.value, delta=chk.detail or chk.status, delta_color="off")
+
+        if report.reconciliation_available and report.reconciliation_rows:
+            rec_df = pd.DataFrame([r.model_dump() for r in report.reconciliation_rows])
+            st.dataframe(rec_df, use_container_width=True, hide_index=True)
+
+        with st.expander("🔧 Technical Audit Details (for Analytics Engineers)", expanded=False):
+            st.caption(
+                f"AST: `{report.ast_status}` · Read-Only: `{'YES' if report.read_only_verified else 'NO'}` · "
+                f"1:N Join Fanout: `{report.fanout_risk}` · Source: `{report.source_label}` · "
+                f"spec_hash: `{report.spec_hash or 'none'}`"
+            )
+            st.code(report.sql.strip(), language="sql")
+
+
 def main() -> None:
     st.set_page_config(
         page_title=WORKBENCH_TITLE,
@@ -2073,6 +2297,10 @@ def main() -> None:
         st.stop()
 
     api_key = _render_sidebar(db_url, state)
+    if st.session_state.get("demo_scenario_mode", "").startswith("🔴 Before"):
+        _render_before_blackbox_demo(db_url)
+        return
+
     catalog = _cached_jaffle_catalog()
 
     st.caption(
