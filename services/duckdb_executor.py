@@ -101,6 +101,10 @@ class DatabaseReflectionService:
 
 
 GEMINI_MODEL_FALLBACK_CHAIN: tuple[str, ...] = (
+    "gemini-4-neon",
+    "gemini-4-helium",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
     "gemini-3.6-flash",
@@ -108,16 +112,68 @@ GEMINI_MODEL_FALLBACK_CHAIN: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
 )
 
+_EXCLUDED_MODEL_TOKENS = ("image", "lyria", "antigravity", "deep-research", "embedding", "nano-banana", "omni")
+
+
+def list_available_gemini_models(api_key: str, timeout: float = 6.0) -> list[str]:
+    """Query Gemini v1 ListModels API and return text-generation models ordered newest-first.
+
+    Falls back to GEMINI_MODEL_FALLBACK_CHAIN if no API key is provided or discovery fails.
+    """
+    if not api_key or not api_key.strip():
+        return list(GEMINI_MODEL_FALLBACK_CHAIN)
+    import json
+    import re
+    import urllib.request
+
+    url = f"https://generativelanguage.googleapis.com/v1/models?key={api_key.strip()}&pageSize=100"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return list(GEMINI_MODEL_FALLBACK_CHAIN)
+
+    discovered: list[str] = []
+    for entry in payload.get("models", []):
+        methods = entry.get("supportedGenerationMethods", []) or []
+        if "generateContent" not in methods:
+            continue
+        name = str(entry.get("name", "")).removeprefix("models/").strip()
+        low = name.lower()
+        if not low.startswith("gemini-"):
+            continue
+        if any(tok in low for tok in _EXCLUDED_MODEL_TOKENS):
+            continue
+        discovered.append(name)
+
+    if not discovered:
+        return list(GEMINI_MODEL_FALLBACK_CHAIN)
+
+    preferred_rank = {m: i for i, m in enumerate(GEMINI_MODEL_FALLBACK_CHAIN)}
+
+    def _sort_key(model_name: str) -> tuple[int, float, int, str]:
+        if model_name in preferred_rank:
+            return (0, 0.0, preferred_rank[model_name], model_name)
+        m = re.search(r"gemini-(\d+(?:\.\d+)?)", model_name)
+        ver = float(m.group(1)) if m else 0.0
+        is_lite = 1 if "lite" in model_name else 0
+        return (1, -ver, is_lite, model_name)
+
+    return sorted(dict.fromkeys(discovered), key=_sort_key)
+
 
 def _is_transient_gemini_error(exc: Exception) -> bool:
-    """Return True only for temporary Gemini overload/rate-limit errors worth cascading failover."""
+    """Return True for overload/rate-limit (503/429) or unavailable model (404) errors worth failover."""
     msg = str(exc).upper()
-    return any(tok in msg for tok in ("503", "UNAVAILABLE", "HIGH DEMAND", "429", "RESOURCE_EXHAUSTED"))
+    return any(
+        tok in msg
+        for tok in ("503", "UNAVAILABLE", "HIGH DEMAND", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")
+    )
 
 
 def _build_model_attempt_list(primary_model: str) -> list[str]:
     """Return ordered failover chain starting at primary_model and cascading down GEMINI_MODEL_FALLBACK_CHAIN."""
-    clean = (primary_model or "gemini-3.8-flash").strip()
+    clean = (primary_model or GEMINI_MODEL_FALLBACK_CHAIN[0]).strip()
     if clean in GEMINI_MODEL_FALLBACK_CHAIN:
         idx = GEMINI_MODEL_FALLBACK_CHAIN.index(clean)
         return list(GEMINI_MODEL_FALLBACK_CHAIN[idx:])

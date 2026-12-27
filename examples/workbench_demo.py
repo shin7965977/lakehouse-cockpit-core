@@ -76,7 +76,7 @@ from services.warehouse_adapters import ExecutionResult, WarehouseAdapter, Wareh
 
 WORKBENCH_TITLE = "AI Analytics Workbench & Data Governance Lab POC"
 MAX_LLM_CALLS_PER_SESSION = 20
-DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-neon").strip() or "gemini-4-neon"
 _ENV_FALLBACK_MODELS = tuple(
     m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()
 )
@@ -87,6 +87,10 @@ GEMINI_MODEL_OPTIONS = tuple(
             *(
                 _ENV_FALLBACK_MODELS
                 or (
+                    "gemini-4-neon",
+                    "gemini-4-helium",
+                    "gemini-4-hydrogen",
+                    "gemini-4-carbon",
                     "gemini-3.8-flash",
                     "gemini-3.7-flash",
                     "gemini-3.6-flash",
@@ -97,6 +101,23 @@ GEMINI_MODEL_OPTIONS = tuple(
         )
     )
 )
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_available_gemini_models(api_key: str) -> tuple[str, ...]:
+    try:
+        from services.duckdb_executor import list_available_gemini_models
+    except (ImportError, ValueError):
+        from ..services.duckdb_executor import list_available_gemini_models
+    discovered = list_available_gemini_models(api_key)
+    env_override = tuple(
+        dict.fromkeys(
+            (DEFAULT_GEMINI_MODEL, *(_ENV_FALLBACK_MODELS or tuple(discovered)))
+        )
+    )
+    if os.getenv("GEMINI_MODEL") or _ENV_FALLBACK_MODELS:
+        return env_override
+    return tuple(discovered) or GEMINI_MODEL_OPTIONS
 ELEMENTARY_REPORT_PATH = ROOT / "examples" / "demo_artifacts" / "elementary_report.html"
 DBT_DOCS_STATIC_PATH = ROOT / "examples" / "demo_artifacts" / "dbt_docs_static.html"
 TIMELINE_SNAPSHOTS_PATH = ROOT / "examples" / "demo_artifacts" / "timeline_snapshots.json"
@@ -536,17 +557,18 @@ def _render_sidebar(db_url: str, state: dict[str, Any]) -> str:
                 type="password",
                 help="Optional for deterministic Labs (Tab 1, AST Gate, Tab 3-6). Required for live AI chat in Tab 2.",
             )
-        current_model = st.session_state.get("selected_gemini_model", DEFAULT_GEMINI_MODEL)
-        if current_model not in GEMINI_MODEL_OPTIONS:
-            current_model = DEFAULT_GEMINI_MODEL
+        available_models = _cached_available_gemini_models(api_key)
+        current_model = st.session_state.get("selected_gemini_model", available_models[0])
+        if current_model not in available_models:
+            current_model = available_models[0]
         selected_model = st.selectbox(
-            "Primary LLM Model (auto-failover on 503/429)",
-            options=list(GEMINI_MODEL_OPTIONS),
-            index=list(GEMINI_MODEL_OPTIONS).index(current_model),
-            help="Defaults to `gemini-3.8-flash` or `GEMINI_MODEL` env var (`GEMINI_FALLBACK_MODELS` overrides failover). On transient 503/429 rate limits, cascades through the remaining models (logged in Langfuse).",
+            "Primary LLM Model (auto-failover on 503/429/404)",
+            options=list(available_models),
+            index=list(available_models).index(current_model),
+            help="Discovered live from Gemini v1 ListModels API (cached 1h), ordered newest-first. Override via `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` env vars.",
         )
         st.session_state["selected_gemini_model"] = selected_model
-        failover_preview = " → ".join(GEMINI_MODEL_OPTIONS[:4])
+        failover_preview = " → ".join(available_models[:4])
         st.caption(
             f"Session LLM quota: **{st.session_state['llm_calls']} / {MAX_LLM_CALLS_PER_SESSION}** · "
             f"Failover: `{failover_preview}`"
