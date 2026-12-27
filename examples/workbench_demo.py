@@ -76,13 +76,28 @@ from services.warehouse_adapters import ExecutionResult, WarehouseAdapter, Wareh
 
 WORKBENCH_TITLE = "AI Analytics Workbench & Data Governance Lab POC"
 MAX_LLM_CALLS_PER_SESSION = 20
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-GEMINI_MODEL_OPTIONS = (
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
+DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
+_ENV_FALLBACK_MODELS = tuple(
+    m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()
+)
+GEMINI_MODEL_OPTIONS = tuple(
+    dict.fromkeys(
+        (
+            DEFAULT_GEMINI_MODEL,
+            *(
+                _ENV_FALLBACK_MODELS
+                or (
+                    "gemini-flash-latest",
+                    "gemini-flash-lite-latest",
+                    "gemini-3.8-flash",
+                    "gemini-3.7-flash",
+                    "gemini-3.6-flash",
+                    "gemini-3.5-flash",
+                    "gemini-3.5-flash-lite",
+                )
+            ),
+        )
+    )
 )
 ELEMENTARY_REPORT_PATH = ROOT / "examples" / "demo_artifacts" / "elementary_report.html"
 DBT_DOCS_STATIC_PATH = ROOT / "examples" / "demo_artifacts" / "dbt_docs_static.html"
@@ -523,18 +538,20 @@ def _render_sidebar(db_url: str, state: dict[str, Any]) -> str:
                 type="password",
                 help="Optional for deterministic Labs (Tab 1, AST Gate, Tab 3-6). Required for live AI chat in Tab 2.",
             )
+        current_model = st.session_state.get("selected_gemini_model", DEFAULT_GEMINI_MODEL)
+        if current_model not in GEMINI_MODEL_OPTIONS:
+            current_model = DEFAULT_GEMINI_MODEL
         selected_model = st.selectbox(
             "Primary LLM Model (auto-failover on 503/429)",
             options=list(GEMINI_MODEL_OPTIONS),
-            index=list(GEMINI_MODEL_OPTIONS).index(
-                st.session_state.get("selected_gemini_model", DEFAULT_GEMINI_MODEL)
-            ),
-            help="Uses the selected model first; on transient Google 503/429 rate limits, automatically cascades through 3.8 -> 3.7 -> 3.6 -> 3.5 -> 3.5-flash-lite (all logged in Langfuse).",
+            index=list(GEMINI_MODEL_OPTIONS).index(current_model),
+            help="Defaults to dynamic alias (`gemini-flash-latest`) or `GEMINI_MODEL` env var. On transient 503/429 rate limits, cascades through the remaining models (logged in Langfuse).",
         )
         st.session_state["selected_gemini_model"] = selected_model
+        failover_preview = " → ".join(GEMINI_MODEL_OPTIONS[:4])
         st.caption(
             f"Session LLM quota: **{st.session_state['llm_calls']} / {MAX_LLM_CALLS_PER_SESSION}** · "
-            f"Failover: `3.8 → 3.7 → 3.6 → 3.5 → lite`"
+            f"Failover: `{failover_preview}`"
         )
         lf_st = _cached_langfuse_status(
             bool(_resolve_secret("LANGFUSE_PUBLIC_KEY")),
