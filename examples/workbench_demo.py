@@ -76,7 +76,7 @@ from services.warehouse_adapters import ExecutionResult, WarehouseAdapter, Wareh
 
 WORKBENCH_TITLE = "AI Analytics Workbench & Data Governance Lab POC"
 MAX_LLM_CALLS_PER_SESSION = 20
-DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
+DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
 _ENV_FALLBACK_MODELS = tuple(
     m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()
 )
@@ -87,8 +87,6 @@ GEMINI_MODEL_OPTIONS = tuple(
             *(
                 _ENV_FALLBACK_MODELS
                 or (
-                    "gemini-flash-latest",
-                    "gemini-flash-lite-latest",
                     "gemini-3.8-flash",
                     "gemini-3.7-flash",
                     "gemini-3.6-flash",
@@ -545,7 +543,7 @@ def _render_sidebar(db_url: str, state: dict[str, Any]) -> str:
             "Primary LLM Model (auto-failover on 503/429)",
             options=list(GEMINI_MODEL_OPTIONS),
             index=list(GEMINI_MODEL_OPTIONS).index(current_model),
-            help="Defaults to dynamic alias (`gemini-flash-latest`) or `GEMINI_MODEL` env var. On transient 503/429 rate limits, cascades through the remaining models (logged in Langfuse).",
+            help="Defaults to `gemini-3.8-flash` or `GEMINI_MODEL` env var (`GEMINI_FALLBACK_MODELS` overrides failover). On transient 503/429 rate limits, cascades through the remaining models (logged in Langfuse).",
         )
         st.session_state["selected_gemini_model"] = selected_model
         failover_preview = " → ".join(GEMINI_MODEL_OPTIONS[:4])
