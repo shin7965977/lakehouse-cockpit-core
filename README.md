@@ -11,7 +11,9 @@
 [![Elementary](https://img.shields.io/badge/Data%20Observability-Elementary-10B981)](https://shin7965977.github.io/lakehouse-cockpit-core/elementary_report.html)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **Turn ambiguous business questions into validated, reviewable, and reusable analytics changes—not just one-off SQL answers.**
+> **Make AI-generated analytics verifiable today, and make analytics assets governable at scale tomorrow.**
+>
+> Turn ambiguous business questions into validated, reviewable, and reusable analytics changes—not just one-off SQL answers.
 
 AI Analytics Workbench connects **business exploration** with **Analytics Engineering delivery**. It helps teams clarify business intent, identify gaps against existing dbt models and metrics, validate exploratory SQL, and prepare governed analytics asset proposals for human review.
 
@@ -370,27 +372,34 @@ For API deployment and rollback details, see [`docs/AI_ANALYTICS_DEPLOYMENT_RUNB
 
 ---
 
-## 9. Roadmap
+## 9. Product Vision & Roadmap
 
-### Priority 1 — Complete the business-to-engineering handoff
+> **Make AI-generated analytics verifiable today, and make analytics assets governable at scale tomorrow.**
 
-- Persist confirmed Business Intent, semantic decisions, and evidence as a reviewable requirement contract.
-- Produce an explicit minimal change plan: **reuse / extend / build / blocked**.
-- Add downstream dependency and impact checks, including affected models and metrics.
-- Create real GitHub Draft PRs from validated bundles, subject to repository permissions and human review.
+Our short-term and long-term goals are causally linked—not two separate products. **Without verifiable analysis, there is no reliable Asset Admission Control.**
 
-### Priority 2 — Strengthen trust and measurable outcomes
+- **Short-term Goal — Verifiable & Observable AI Analytics:** Make AI-generated analysis observable and verifiable so teams know which data was used, which SQL ran, whether data quality/metrics/semantics are valid, and where human approval is required.
+- **Long-term Goal — Analytics Asset Governance:** When AI generates analytics assets at scale, decide which assets deserve to exist via explicit **Asset Admission Control**:
+  - `REUSE` — Reuse an existing governed asset.
+  - `MODIFY` — Extend or update an existing asset.
+  - `CREATE` — Create a new governed asset.
+  - `REJECT` — Reject unnecessary, redundant, or invalid assets.
+  - `DEFER` — Pause decision when evidence or intent is insufficient.
+- **Ultimate Vision — Trusted Analytics Asset Lifecycle:** Go from business questions to verifiable, governable, maintainable analytics assets.
 
-- Build a curated golden dataset of business questions, expected metric interpretations, and verified analytical results.
-- Evaluate requirement accuracy, gap-classification quality, SQL correctness, and time-to-reviewable-change.
-- Add narrative-to-data numeric fact checking and user-feedback-to-evaluation linkage.
-- Strengthen production RBAC, approval separation, column policies, and tenant-isolation tests.
+### Five-Phase Roadmap
 
-### Priority 3 — Extend integrations pragmatically
+| Phase | Core Capability | Key Outcomes |
+| :--- | :--- | :--- |
+| **Phase 1** | **AI Observability** | Execution trace, SQL visibility, data lineage |
+| **Phase 2** | **AI Verification** | SQL, metric, data quality, and semantic validation |
+| **Phase 3** | **Evidence & Review** | Verification reports and human approval gates |
+| **Phase 4** | **Asset Admission Control** | `REUSE` / `MODIFY` / `CREATE` / `REJECT` / `DEFER` |
+| **Phase 5** | **Asset Lifecycle Governance** | Versioning, ownership, monitoring, deprecation |
 
-- Add enterprise catalog/lineage integration only when a customer requires it.
-- Support additional semantic output adapters after proving a concrete BI integration use case.
-- Expose selected capabilities through stable APIs or MCP-style integrations without duplicating existing platforms.
+### Strategic Guardrail
+
+In the near term, we intentionally avoid rebuilding a full Data Catalog, Data Observability, or Data Governance platform. First, we must prove one thing: **can this system help data teams trust AI-generated analytics without manually re-checking every single step?**
 
 ### North-star metric
 

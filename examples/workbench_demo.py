@@ -1514,9 +1514,10 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                     with st.expander("View SQL Diff (vs. prior QuerySpec)", expanded=True):
                         st.code(val.sql_diff, language="diff")
 
-        # Live Preview + 1-Click Promote to Build!
+        # Live Preview + BA Verification Report + 1-Click Promote to Build!
         preview_df = st.session_state.get("last_preview_df")
         if isinstance(preview_df, pd.DataFrame) and not preview_df.empty:
+            _render_ba_verification_report(db_url, preview_df)
             with st.container(border=True):
                 pl, pr = st.columns([2.5, 1.5])
                 pl.caption(f"Provenance: `neon_postgres_readonly` (postgres) · **{len(preview_df)} rows**")
@@ -2136,6 +2137,117 @@ def _render_before_blackbox_demo(db_url: str) -> None:
             👉 **Now switch the sidebar back to `🟢 After: Lakehouse Cockpit (Governed)` and ask the same question.**
             """
         )
+
+
+def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> None:
+    """Render the BA-first Verification Report card with static HTML/JSON exports."""
+    try:
+        from services.verification_report import (
+            build_verification_report,
+            fetch_revenue_reconciliation,
+        )
+    except (ImportError, ValueError):
+        from ..services.verification_report import (
+            build_verification_report,
+            fetch_revenue_reconciliation,
+        )
+
+    spec = st.session_state.get("active_spec")
+    val = st.session_state.get("last_validation")
+    sql = str(
+        st.session_state.get("last_executed_sql")
+        or st.session_state.get("sql_editor_text")
+        or (getattr(spec, "sql", "") if spec is not None else "")
+    )
+    question = str(
+        st.session_state.get("last_user_question")
+        or (getattr(spec, "business_question", "") if spec is not None else "")
+        or "Exploratory analytics query"
+    )
+    spec_hash = spec.compute_spec_hash()[:12] if (spec is not None and hasattr(spec, "compute_spec_hash")) else ""
+    ast_status = getattr(val, "status", "VALID") if val is not None else "UNKNOWN"
+    ast_valid = ast_status == "VALID"
+    fanout_risk = "DETECTED" if (val is not None and any("FANOUT" in str(c) for c in getattr(val, "reason_codes", []))) else "NONE"
+    assumptions = list(getattr(spec, "assumptions", []) or []) if spec is not None else None
+
+    cache_key = f"{spec_hash}:{len(preview_df)}:{hash(sql)}"
+    if st.session_state.get("vr_cache_key") != cache_key:
+        st.session_state["vr_reconciliation"] = fetch_revenue_reconciliation(
+            sql=sql,
+            db_url=db_url,
+            execute_fn=execute_neon_readonly,
+            preview_df=preview_df,
+        )
+        st.session_state["vr_cache_key"] = cache_key
+
+    report = build_verification_report(
+        question=question,
+        sql=sql,
+        preview_df=preview_df,
+        ast_valid=ast_valid,
+        ast_status=ast_status,
+        spec_hash=spec_hash,
+        fanout_risk=fanout_risk,
+        source_label="neon_postgres_readonly",
+        read_only_verified=True,
+        assumptions=assumptions,
+        reconciliation=st.session_state.get("vr_reconciliation"),
+    )
+
+    with st.container(border=True):
+        hdr_l, hdr_r1, hdr_r2 = st.columns([3.0, 1.0, 1.0])
+        hdr_l.markdown("#### Verification Report (BA View)")
+        hdr_r1.download_button(
+            "Download HTML",
+            data=report.to_html(),
+            file_name="verification_report.html",
+            mime="text/html",
+            use_container_width=True,
+            key="vr_dl_html",
+        )
+        hdr_r2.download_button(
+            "Download JSON",
+            data=report.to_json(),
+            file_name="verification_report.json",
+            mime="application/json",
+            use_container_width=True,
+            key="vr_dl_json",
+        )
+
+        banner_text = f"**{report.status_title}** — {report.status_reason}"
+        if report.status == "READY_FOR_DECISION":
+            st.success(f"🟢 {banner_text}")
+        elif report.status == "REVIEW_RECOMMENDED":
+            st.warning(f"🟡 {banner_text}")
+        else:
+            st.error(f"🔴 {banner_text}")
+
+        c1, c2, c3 = st.columns(3)
+        c1.markdown(f"**Data Source Chosen**\n\n{report.data_source_summary}")
+        c2.markdown(f"**Business Rule Applied**\n\n{report.business_rule_summary}")
+        c3.markdown(f"**Key Finding**\n\n{report.key_finding_summary}")
+
+        if report.alternative_interpretations:
+            st.info(
+                "**Other Possible Interpretations:** "
+                + " ".join(report.alternative_interpretations)
+            )
+
+        chk_cols = st.columns(max(1, len(report.checks)))
+        for col, chk in zip(chk_cols, report.checks):
+            col.metric(chk.label, chk.value, delta=chk.detail or chk.status, delta_color="off")
+
+        if report.reconciliation_available and report.reconciliation_rows:
+            rec_df = pd.DataFrame([r.model_dump() for r in report.reconciliation_rows])
+            st.dataframe(rec_df, use_container_width=True, hide_index=True)
+
+        with st.expander("🔧 Technical Audit Details (for Analytics Engineers)", expanded=False):
+            st.caption(
+                f"AST: `{report.ast_status}` · Read-Only: `{'YES' if report.read_only_verified else 'NO'}` · "
+                f"1:N Join Fanout: `{report.fanout_risk}` · Source: `{report.source_label}` · "
+                f"spec_hash: `{report.spec_hash or 'none'}`"
+            )
+            st.code(report.sql.strip(), language="sql")
 
 
 def main() -> None:
