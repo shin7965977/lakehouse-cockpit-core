@@ -341,7 +341,10 @@ def _is_governed_sql(sql: str) -> bool:
     return any(tok in low for tok in GOVERNED_TABLE_HINTS) and "raw.raw_orders" not in low
 
 
-def _extract_key_finding(df: pd.DataFrame | None) -> str:
+def _extract_key_finding(
+    df: pd.DataFrame | None,
+    reconciliation: RevenueReconciliation | None = None,
+) -> str:
     if df is None or df.empty:
         return "No rows returned — do not use this result for decision-making."
     cols = {c.lower(): c for c in df.columns}
@@ -354,10 +357,18 @@ def _extract_key_finding(df: pd.DataFrame | None) -> str:
         work[rev_col] = pd.to_numeric(work[rev_col], errors="coerce").fillna(0.0)
         work = work.sort_values(rev_col, ascending=False)
         top = work.iloc[0]
+        seg_name = str(top[seg_col])
         total = float(work[rev_col].sum())
         share = (float(top[rev_col]) / total * 100.0) if total > 0 else 0.0
-        parts = [f"{top[seg_col]} leads at ${float(top[rev_col]):,.2f} ({share:.1f}% of total)"]
-        if ord_col and pd.notna(top[ord_col]):
+        parts = [f"{seg_name} leads at ${float(top[rev_col]):,.2f} ({share:.1f}% of total)"]
+        rec_row = (
+            next((r for r in reconciliation.rows if r.segment == seg_name), None)
+            if (reconciliation is not None and reconciliation.available)
+            else None
+        )
+        if rec_row is not None and rec_row.completed_order_count > 0:
+            parts.append(f"{rec_row.completed_order_count} completed orders ({rec_row.order_count} total)")
+        elif ord_col and pd.notna(top[ord_col]):
             parts.append(f"{int(top[ord_col])} orders")
         if aov_col and pd.notna(top[aov_col]):
             parts.append(f"avg basket ${float(top[aov_col]):,.2f}")
@@ -629,7 +640,7 @@ def build_verification_report(
         status_reason=status_reason,
         data_source_summary=data_source_summary,
         business_rule_summary=resolved_rule,
-        key_finding_summary=_extract_key_finding(preview_df),
+        key_finding_summary=_extract_key_finding(preview_df, rec),
         alternative_interpretations=alt_notes,
         checks=checks,
         reconciliation_available=bool(rec and rec.available),
