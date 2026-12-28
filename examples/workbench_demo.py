@@ -1009,15 +1009,32 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                 "and does it come from bigger baskets or more frequent orders?"
             )
 
-        for msg in st.session_state["chat_messages"]:
+        last_user_q = ""
+        for msg_idx, msg in enumerate(st.session_state["chat_messages"]):
+            if msg["role"] == "user":
+                last_user_q = str(msg.get("content") or "")
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
                 ev_list = msg.get("evidence") or []
                 if ev_list:
+                    primary_ev = next(
+                        (e for e in ev_list if e.get("status") == "SUCCEEDED" and e.get("rows") and e.get("sql")),
+                        None,
+                    )
+                    if primary_ev is not None:
+                        _render_ba_verification_report(
+                            db_url,
+                            pd.DataFrame(primary_ev["rows"]),
+                            override_sql=str(primary_ev["sql"]),
+                            override_question=last_user_q or str(primary_ev.get("title") or "Exploratory analytics query"),
+                            override_spec_hash=str(primary_ev.get("spec_hash") or "")[:12],
+                            override_ast_status="VALID",
+                            key_prefix=f"consult_{msg_idx}",
+                        )
                     total_rows = sum(int(e.get("row_count", 0)) for e in ev_list)
                     with st.expander(
                         f"📊 Query Evidence ({len(ev_list)} read-only quer{'y' if len(ev_list) == 1 else 'ies'} · {total_rows} rows)",
-                        expanded=True,
+                        expanded=False,
                     ):
                         for ev in ev_list:
                             status_icon = "✅" if ev.get("status") == "SUCCEEDED" else "❌"
@@ -2176,7 +2193,16 @@ def _render_before_blackbox_demo(db_url: str) -> None:
         )
 
 
-def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> None:
+def _render_ba_verification_report(
+    db_url: str,
+    preview_df: pd.DataFrame,
+    *,
+    override_sql: str | None = None,
+    override_question: str | None = None,
+    override_spec_hash: str | None = None,
+    override_ast_status: str | None = None,
+    key_prefix: str = "gate",
+) -> None:
     """Render the BA-first Verification Report card with static HTML/JSON exports."""
     try:
         from services.verification_report import (
@@ -2192,32 +2218,56 @@ def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> Non
     spec = st.session_state.get("active_spec")
     val = st.session_state.get("last_validation")
     sql = str(
-        (getattr(val, "executable_sql", "") if val is not None else "")
-        or st.session_state.get("editor_sql")
-        or (spec.compile_sql() if (spec is not None and hasattr(spec, "compile_sql")) else "")
+        override_sql
+        if override_sql is not None
+        else (
+            (getattr(val, "executable_sql", "") if val is not None else "")
+            or st.session_state.get("editor_sql")
+            or (spec.compile_sql() if (spec is not None and hasattr(spec, "compile_sql")) else "")
+        )
     )
     question = str(
-        st.session_state.get("last_user_question")
-        or (getattr(spec, "question", "") if spec is not None else "")
-        or "Exploratory analytics query"
+        override_question
+        if override_question is not None
+        else (
+            st.session_state.get("last_user_question")
+            or (getattr(spec, "question", "") if spec is not None else "")
+            or "Exploratory analytics query"
+        )
     )
-    spec_hash = spec.compute_spec_hash()[:12] if (spec is not None and hasattr(spec, "compute_spec_hash")) else ""
-    ast_status = getattr(val, "status", "VALID") if val is not None else "UNKNOWN"
+    spec_hash = (
+        override_spec_hash
+        if override_spec_hash is not None
+        else (spec.compute_spec_hash()[:12] if (spec is not None and hasattr(spec, "compute_spec_hash")) else "")
+    )
+    ast_status = (
+        override_ast_status
+        if override_ast_status is not None
+        else (getattr(val, "status", "VALID") if val is not None else "UNKNOWN")
+    )
     ast_valid = ast_status != "BLOCKED"
-    fanout_risk = "DETECTED" if (val is not None and any("FANOUT" in str(c) for c in getattr(val, "reason_codes", []))) else "NONE"
-    assumptions = list(getattr(spec, "assumptions", []) or []) if spec is not None else None
+    fanout_risk = (
+        "NONE"
+        if override_ast_status is not None
+        else (
+            "DETECTED"
+            if (val is not None and any("FANOUT" in str(c) for c in getattr(val, "reason_codes", [])))
+            else "NONE"
+        )
+    )
+    assumptions = None if override_sql is not None else (list(getattr(spec, "assumptions", []) or []) if spec is not None else None)
 
-    cache_key = f"{spec_hash}:{len(preview_df)}:{hash(sql)}"
-    if st.session_state.get("vr_cache_key") != cache_key:
-        st.session_state["vr_reconciliation"] = fetch_revenue_reconciliation(
+    cache_store = st.session_state.setdefault("vr_reconciliation_cache", {})
+    cache_key = f"{key_prefix}:{spec_hash}:{len(preview_df)}:{hash(sql)}"
+    if cache_key not in cache_store:
+        cache_store[cache_key] = fetch_revenue_reconciliation(
             sql=sql,
             db_url=db_url,
             execute_fn=execute_neon_readonly,
             preview_df=preview_df,
         )
-        st.session_state["vr_cache_key"] = cache_key
 
-    cand_draft = st.session_state.get("candidate_draft")
+    cand_draft = None if override_sql is not None else st.session_state.get("candidate_draft")
     ba_rule_summary = str(getattr(cand_draft, "business_rule_summary", "") or "").strip() if cand_draft is not None else ""
 
     report = build_verification_report(
@@ -2232,7 +2282,7 @@ def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> Non
         read_only_verified=True,
         business_rule_summary=ba_rule_summary,
         assumptions=assumptions,
-        reconciliation=st.session_state.get("vr_reconciliation"),
+        reconciliation=cache_store.get(cache_key),
     )
 
     with st.container(border=True):
@@ -2241,18 +2291,18 @@ def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> Non
         hdr_r1.download_button(
             "Download HTML",
             data=report.to_html(),
-            file_name="verification_report.html",
+            file_name=f"verification_report_{key_prefix}.html",
             mime="text/html",
             use_container_width=True,
-            key="vr_dl_html",
+            key=f"vr_dl_html_{key_prefix}",
         )
         hdr_r2.download_button(
             "Download JSON",
             data=report.to_json(),
-            file_name="verification_report.json",
+            file_name=f"verification_report_{key_prefix}.json",
             mime="application/json",
             use_container_width=True,
-            key="vr_dl_json",
+            key=f"vr_dl_json_{key_prefix}",
         )
 
         banner_text = f"**{report.status_title}** — {report.status_reason}"

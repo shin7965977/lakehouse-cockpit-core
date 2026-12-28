@@ -206,7 +206,7 @@ def test_avg_basket_uses_completed_order_count_and_scd2_shift_is_shown() -> None
     report = build_verification_report(
         question="Revenue by customer tier",
         sql=DAY0_GOLD_SQL,
-        preview_df=pd.DataFrame([{"customer_tier": "VIP", "total_revenue": 500.0}]),
+        preview_df=pd.DataFrame([{"customer_tier": "VIP", "total_revenue": 500.0, "total_orders": 3}]),
         ast_valid=True,
         business_rule_summary="Completed Orders Only: counts only Completed orders.",
         assumptions=["Long technical assumption with NULLIF(SUM(order_count), 0)"],
@@ -214,6 +214,7 @@ def test_avg_basket_uses_completed_order_count_and_scd2_shift_is_shown() -> None
     )
     assert "NULLIF" not in report.business_rule_summary
     assert report.technical_assumptions == ["Long technical assumption with NULLIF(SUM(order_count), 0)"]
+    assert "2 completed orders (3 total)" in report.key_finding_summary
     assert any("$200.00" in note for note in report.alternative_interpretations)
 
 
