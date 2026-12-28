@@ -42,6 +42,7 @@ class TierReconciliationRow(BaseModel):
 
     segment: str
     order_count: int
+    completed_order_count: int = 0
     raw_total: float
     excluded_amount: float
     verified_revenue: float
@@ -62,6 +63,7 @@ class RevenueReconciliation(BaseModel):
     negative_amounts: int = 0
     null_customer_ids: int = 0
     scd2_multi_version_customers: int = 0
+    scd2_vip_revenue_shift: float | None = None
     baseline_gap: float | None = None
 
 
@@ -99,6 +101,7 @@ class VerificationReport(BaseModel):
     spec_hash: str = ""
     sql: str = ""
     row_count: int = 0
+    technical_assumptions: list[str] = Field(default_factory=list)
 
     def to_json(self) -> str:
         """Serialize report as indented JSON suitable for CI / Evidence.dev."""
@@ -379,6 +382,7 @@ def fetch_revenue_reconciliation(
         SELECT
             COALESCE(c.customer_tier, 'Unknown') AS segment,
             COUNT(o.order_id) AS order_count,
+            COUNT(o.order_id) FILTER (WHERE o.status = 'Completed') AS completed_order_count,
             ROUND(COALESCE(SUM(o.order_total), 0)::numeric, 2) AS raw_total,
             ROUND(COALESCE(SUM(CASE WHEN o.status = 'Completed' THEN o.order_total ELSE 0 END), 0)::numeric, 2) AS verified_revenue
         FROM raw.raw_orders o
@@ -402,6 +406,16 @@ def fetch_revenue_reconciliation(
             HAVING COUNT(*) > 1
         ) t
     """
+    scd2_vip_sql = """
+        SELECT
+            ROUND(COALESCE(SUM(CASE WHEN o.status = 'Completed' THEN o.order_total ELSE 0 END), 0)::numeric, 2) AS scd2_vip_revenue
+        FROM raw.raw_orders o
+        INNER JOIN dbt_snapshots.snap_customers_dbt s
+            ON o.customer_id = s.customer_id
+            AND o.order_date >= CAST(s.dbt_valid_from AS DATE)
+            AND (s.dbt_valid_to IS NULL OR o.order_date < CAST(s.dbt_valid_to AS DATE))
+        WHERE s.customer_tier = 'VIP'
+    """
     try:
         tier_df = execute_fn(tier_sql, max_rows=20, db_url=db_url)
         anom_df = execute_fn(anomaly_sql, max_rows=1, db_url=db_url)
@@ -409,16 +423,23 @@ def fetch_revenue_reconciliation(
         return RevenueReconciliation(available=False, note=f"Reconciliation query failed: {exc}")
 
     scd2_count = 0
+    scd2_vip_rev: float | None = None
     try:
         scd2_df = execute_fn(scd2_sql, max_rows=1, db_url=db_url)
         if not scd2_df.empty:
             scd2_count = int(scd2_df.iloc[0]["multi_version_customers"])
+        if scd2_count > 0:
+            vip_df = execute_fn(scd2_vip_sql, max_rows=1, db_url=db_url)
+            if not vip_df.empty and pd.notna(vip_df.iloc[0]["scd2_vip_revenue"]):
+                scd2_vip_rev = float(vip_df.iloc[0]["scd2_vip_revenue"])
     except Exception:
         scd2_count = 0
+        scd2_vip_rev = None
 
     rows: list[TierReconciliationRow] = []
     for _, r in tier_df.iterrows():
         cnt = int(r["order_count"])
+        comp_cnt = int(r["completed_order_count"]) if "completed_order_count" in r else cnt
         raw_t = float(r["raw_total"])
         ver_t = float(r["verified_revenue"])
         excl = round(raw_t - ver_t, 2)
@@ -426,10 +447,11 @@ def fetch_revenue_reconciliation(
             TierReconciliationRow(
                 segment=str(r["segment"]),
                 order_count=cnt,
+                completed_order_count=comp_cnt,
                 raw_total=raw_t,
                 excluded_amount=excl,
                 verified_revenue=ver_t,
-                avg_basket=round(ver_t / cnt, 2) if cnt else 0.0,
+                avg_basket=round(ver_t / comp_cnt, 2) if comp_cnt else 0.0,
             )
         )
 
@@ -437,6 +459,13 @@ def fetch_revenue_reconciliation(
     ver_sum = round(sum(r.verified_revenue for r in rows), 2)
     excl_sum = round(raw_sum - ver_sum, 2)
     excl_pct = round((excl_sum / ver_sum * 100.0), 1) if ver_sum > 0 else 0.0
+
+    latest_vip_rev = next((r.verified_revenue for r in rows if r.segment == "VIP"), None)
+    scd2_shift = (
+        round(latest_vip_rev - scd2_vip_rev, 2)
+        if (latest_vip_rev is not None and scd2_vip_rev is not None)
+        else None
+    )
 
     dup_ids = int(anom_df.iloc[0]["duplicate_order_ids"]) if not anom_df.empty else 0
     neg_amt = int(anom_df.iloc[0]["negative_amounts"]) if not anom_df.empty else 0
@@ -460,6 +489,7 @@ def fetch_revenue_reconciliation(
         negative_amounts=neg_amt,
         null_customer_ids=null_cust,
         scd2_multi_version_customers=scd2_count,
+        scd2_vip_revenue_shift=scd2_shift,
         baseline_gap=gap,
     )
 
@@ -475,6 +505,7 @@ def build_verification_report(
     fanout_risk: str = "NONE",
     source_label: str = "neon_postgres_readonly",
     read_only_verified: bool = True,
+    business_rule_summary: str = "",
     assumptions: list[str] | None = None,
     reconciliation: RevenueReconciliation | None = None,
     error: str = "",
@@ -540,9 +571,13 @@ def build_verification_report(
             review_reasons.append(f"Baseline reconciliation gap is ${gap_val:,.2f}")
         if rec.scd2_multi_version_customers > 0:
             review_reasons.append(f"{rec.scd2_multi_version_customers} customers have SCD2 tier upgrades")
+            shift_txt = (
+                f" Switching to point-in-time historical tier shifts ${abs(rec.scd2_vip_revenue_shift):,.2f} of VIP revenue back to earlier tiers."
+                if (rec.scd2_vip_revenue_shift is not None and abs(rec.scd2_vip_revenue_shift) > 0.01)
+                else " Using point-in-time historical tier instead of latest tier will shift earlier orders back to their original segment."
+            )
             alt_notes.append(
-                f"{rec.scd2_multi_version_customers} customer(s) changed tier over time (SCD Type 2). "
-                "Using point-in-time historical tier instead of latest tier will shift earlier orders back to their original segment."
+                f"{rec.scd2_multi_version_customers} customer(s) changed tier over time (SCD Type 2).{shift_txt}"
             )
     else:
         note = rec.note if (rec is not None and rec.note) else "Automatic revenue baseline reconciliation is not applicable to this query."
@@ -579,12 +614,13 @@ def build_verification_report(
     else:
         data_source_summary = f"Queried {unique_tables}. Not yet promoted to a governed dbt Gold mart."
 
-    if assumptions:
-        business_rule_summary = " ".join(a.strip() for a in assumptions if a.strip())
+    clean_rule = (business_rule_summary or "").strip()
+    if clean_rule:
+        resolved_rule = clean_rule
     elif rec is not None and rec.available:
-        business_rule_summary = "Completed Orders Only: counts only orders with status = 'Completed'; Pending and Returned orders are excluded."
+        resolved_rule = "Completed Orders Only: counts only orders with status = 'Completed'; Pending and Returned orders are excluded."
     else:
-        business_rule_summary = "See Technical Audit Details for exact filters and aggregation rules."
+        resolved_rule = "Standard governed aggregation applied. Expand Technical Audit Details for full assumptions."
 
     return VerificationReport(
         question=question.strip() or "Ad-hoc analytical query",
@@ -592,7 +628,7 @@ def build_verification_report(
         status_title=status_title,
         status_reason=status_reason,
         data_source_summary=data_source_summary,
-        business_rule_summary=business_rule_summary,
+        business_rule_summary=resolved_rule,
         key_finding_summary=_extract_key_finding(preview_df),
         alternative_interpretations=alt_notes,
         checks=checks,
@@ -609,4 +645,5 @@ def build_verification_report(
         spec_hash=spec_hash,
         sql=sql,
         row_count=row_count,
+        technical_assumptions=[a.strip() for a in (assumptions or []) if a and a.strip()],
     )

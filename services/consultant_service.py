@@ -189,7 +189,20 @@ class ConsultantQueryOutcome(BaseModel):
 
 
 class _LlmConsultantAnswerPayload(BaseModel):
-    reply: str
+    executive_summary: str = Field(default="", max_length=240)
+    key_points: list[str] = Field(default_factory=list, max_length=3)
+    follow_up_question: str = Field(default="", max_length=140)
+    reply: str = Field(default="", max_length=900)
+
+    def render_reply(self) -> str:
+        if self.executive_summary.strip():
+            parts = [self.executive_summary.strip()]
+            if self.key_points:
+                parts.append("\n".join(f"- {p.strip()}" for p in self.key_points if p and p.strip()))
+            if self.follow_up_question.strip():
+                parts.append(self.follow_up_question.strip())
+            return "\n\n".join(parts)
+        return self.reply.strip()
 
 
 class ConsultantAnswer(BaseModel):
@@ -434,7 +447,7 @@ def answer_consultant_turn(
     except Exception as exc:
         raise ConsultantError("LLM_ANSWER_FAILED", f"Consultant answer synthesis failed: {exc}") from exc
 
-    return ConsultantAnswer(reply=parsed.reply, resolved_timezone=tz_name)
+    return ConsultantAnswer(reply=parsed.render_reply(), resolved_timezone=tz_name)
 
 
 def summarize_consultation_intent(
@@ -527,11 +540,13 @@ class PreviousCandidateDraft(BaseModel):
 
 class _LlmCandidateSqlPayload(BaseModel):
     can_answer: bool = True
-    source_gap_reason: str = ""
-    title: str = ""
+    source_gap_reason: str = Field(default="", max_length=240)
+    title: str = Field(default="", max_length=120)
     sql: str = ""
-    plain_language_explanation: str = ""
-    assumptions: list[str] = Field(default_factory=list)
+    business_rule_summary: str = Field(default="", max_length=180)
+    plain_language_explanation: str = Field(default="", max_length=300)
+    assumptions: list[str] = Field(default_factory=list, max_length=3)
+    selected_tables: list[str] = Field(default_factory=list, max_length=3)
     group_by: list[str] = Field(default_factory=list)
 
 
@@ -539,6 +554,7 @@ class CandidateQueryDraft(BaseModel):
     version: int = 1
     title: str = ""
     sql: str = ""
+    business_rule_summary: str = ""
     plain_language_explanation: str = ""
     assumptions: list[str] = Field(default_factory=list)
     group_by: list[str] = Field(default_factory=list)
@@ -796,6 +812,7 @@ def draft_candidate_query(
         version=next_version,
         title=parsed.title,
         sql=final_sql,
+        business_rule_summary=parsed.business_rule_summary,
         plain_language_explanation=parsed.plain_language_explanation,
         assumptions=list(parsed.assumptions),
         group_by=normalized_group_by,
