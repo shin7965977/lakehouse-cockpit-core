@@ -1568,10 +1568,9 @@ def _render_tab2_explore(db_url: str, api_key: str, catalog) -> None:
                     with st.expander("View SQL Diff (vs. prior QuerySpec)", expanded=True):
                         st.code(val.sql_diff, language="diff")
 
-        # Live Preview + BA Verification Report + 1-Click Promote to Build!
+        # Live Preview + 1-Click Promote to Build!
         preview_df = st.session_state.get("last_preview_df")
         if isinstance(preview_df, pd.DataFrame) and not preview_df.empty:
-            _render_ba_verification_report(db_url, preview_df)
             with st.container(border=True):
                 pl, pr = st.columns([2.5, 1.5])
                 pl.caption(f"Provenance: `neon_postgres_readonly` (postgres) · **{len(preview_df)} rows**")
