@@ -2217,6 +2217,9 @@ def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> Non
         )
         st.session_state["vr_cache_key"] = cache_key
 
+    cand_draft = st.session_state.get("candidate_draft")
+    ba_rule_summary = str(getattr(cand_draft, "business_rule_summary", "") or "").strip() if cand_draft is not None else ""
+
     report = build_verification_report(
         question=question,
         sql=sql,
@@ -2227,6 +2230,7 @@ def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> Non
         fanout_risk=fanout_risk,
         source_label="neon_postgres_readonly",
         read_only_verified=True,
+        business_rule_summary=ba_rule_summary,
         assumptions=assumptions,
         reconciliation=st.session_state.get("vr_reconciliation"),
     )
@@ -2270,13 +2274,35 @@ def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> Non
                 + " ".join(report.alternative_interpretations)
             )
 
+        status_colors = {"PASS": "#059669", "WARN": "#b45309", "FAIL": "#dc2626", "NA": "#64748b"}
         chk_cols = st.columns(max(1, len(report.checks)))
         for col, chk in zip(chk_cols, report.checks):
-            col.metric(chk.label, chk.value, delta=chk.detail or chk.status, delta_color="off")
+            clr = status_colors.get(chk.status, "#64748b")
+            col.markdown(
+                f'<div style="border:1px solid #e2e8f0;border-radius:10px;padding:12px;background:#fcfdff;">'
+                f'<div style="font-size:12px;color:#64748b;font-weight:600;">{html.escape(chk.label)}</div>'
+                f'<div style="font-size:22px;font-weight:800;color:#0f172a;margin:4px 0 2px;">{html.escape(chk.value)}</div>'
+                f'<div style="font-size:12px;color:{clr};font-weight:600;">{html.escape(chk.detail or chk.status)}</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
 
         if report.reconciliation_available and report.reconciliation_rows:
-            rec_df = pd.DataFrame([r.model_dump() for r in report.reconciliation_rows])
-            st.dataframe(rec_df, use_container_width=True, hide_index=True)
+            rec_display = pd.DataFrame(
+                [
+                    {
+                        "Customer Tier": r.segment,
+                        "All Orders": r.order_count,
+                        "Completed Orders": r.completed_order_count,
+                        "Raw Total (Before)": f"${r.raw_total:,.2f}",
+                        "Excluded (Pending/Returned)": f"-${abs(r.excluded_amount):,.2f}",
+                        "Verified Revenue (After)": f"${r.verified_revenue:,.2f}",
+                        "Avg Basket (Completed)": f"${r.avg_basket:,.2f}",
+                    }
+                    for r in report.reconciliation_rows
+                ]
+            )
+            st.dataframe(rec_display, use_container_width=True, hide_index=True)
 
         with st.expander("🔧 Technical Audit Details (for Analytics Engineers)", expanded=False):
             st.caption(
@@ -2284,6 +2310,10 @@ def _render_ba_verification_report(db_url: str, preview_df: pd.DataFrame) -> Non
                 f"1:N Join Fanout: `{report.fanout_risk}` · Source: `{report.source_label}` · "
                 f"spec_hash: `{report.spec_hash or 'none'}`"
             )
+            if report.technical_assumptions:
+                st.markdown("**Technical Assumptions:**")
+                for a in report.technical_assumptions:
+                    st.markdown(f"- {a}")
             st.code(report.sql.strip(), language="sql")
 
 

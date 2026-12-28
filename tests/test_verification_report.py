@@ -160,3 +160,72 @@ def test_exports_and_html_xss_escaping() -> None:
     assert "<script>alert(1)</script>" not in html_out
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
     assert "-$12,168.00" in html_out
+
+
+def test_avg_basket_uses_completed_order_count_and_scd2_shift_is_shown() -> None:
+    """Regression: avg_basket must divide verified_revenue by completed_order_count, and SCD2 shift $ must be surfaced."""
+    import duckdb
+    from services.verification_report import fetch_revenue_reconciliation
+
+    con = duckdb.connect(":memory:")
+    con.execute("CREATE SCHEMA raw; CREATE SCHEMA dbt_snapshots;")
+    con.execute(
+        """
+        CREATE TABLE raw.raw_customers (
+            customer_id INTEGER, customer_name VARCHAR, customer_tier VARCHAR, region VARCHAR, updated_at DATE
+        );
+        CREATE TABLE raw.raw_orders (
+            order_id INTEGER, customer_id INTEGER, order_date DATE, status VARCHAR, order_total NUMERIC(12, 2), cost_total NUMERIC(12, 2)
+        );
+        CREATE TABLE dbt_snapshots.snap_customers_dbt (
+            customer_id INTEGER, customer_tier VARCHAR, dbt_valid_from DATE, dbt_valid_to DATE
+        );
+        INSERT INTO raw.raw_customers VALUES (1, 'Alice', 'VIP', 'North', DATE '2025-01-10');
+        INSERT INTO raw.raw_orders VALUES
+            (101, 1, DATE '2025-01-02', 'Completed', 200.00, 100.00),
+            (102, 1, DATE '2025-01-05', 'Returned', 100.00, 50.00),
+            (103, 1, DATE '2025-01-12', 'Completed', 300.00, 120.00);
+        INSERT INTO dbt_snapshots.snap_customers_dbt VALUES
+            (1, 'Standard', DATE '2025-01-01', DATE '2025-01-10'),
+            (1, 'VIP', DATE '2025-01-10', NULL);
+        """
+    )
+
+    def _exec(sql: str, max_rows: int = 20, db_url: str = "") -> pd.DataFrame:
+        return con.execute(sql).df()
+
+    rec = fetch_revenue_reconciliation(DAY0_GOLD_SQL, db_url="duckdb://memory", execute_fn=_exec)
+    assert rec is not None and rec.available
+    vip = rec.rows[0]
+    assert vip.order_count == 3
+    assert vip.completed_order_count == 2
+    assert vip.verified_revenue == 500.0
+    assert vip.avg_basket == 250.0  # 500 / 2 completed orders, NOT 500 / 3 = 166.67
+    assert rec.scd2_vip_revenue_shift == 200.0
+
+    report = build_verification_report(
+        question="Revenue by customer tier",
+        sql=DAY0_GOLD_SQL,
+        preview_df=pd.DataFrame([{"customer_tier": "VIP", "total_revenue": 500.0}]),
+        ast_valid=True,
+        business_rule_summary="Completed Orders Only: counts only Completed orders.",
+        assumptions=["Long technical assumption with NULLIF(SUM(order_count), 0)"],
+        reconciliation=rec,
+    )
+    assert "NULLIF" not in report.business_rule_summary
+    assert report.technical_assumptions == ["Long technical assumption with NULLIF(SUM(order_count), 0)"]
+    assert any("$200.00" in note for note in report.alternative_interpretations)
+
+
+def test_consultant_pydantic_schemas_enforce_strict_bounds() -> None:
+    """Pydantic JSON Schemas for Consultation & Candidate SQL must enforce length/item caps."""
+    import pytest
+    from pydantic import ValidationError
+    from services.consultant_service import _LlmCandidateSqlPayload, _LlmConsultantAnswerPayload
+
+    with pytest.raises(ValidationError):
+        _LlmConsultantAnswerPayload(executive_summary="x" * 241)
+
+    with pytest.raises(ValidationError):
+        _LlmCandidateSqlPayload(business_rule_summary="x" * 181, assumptions=["a", "b", "c", "d"])
+
