@@ -104,11 +104,12 @@ The differentiator is **not** any single SQL parser, LLM, or code generator. It 
 - Support bounded SQL repair followed by revalidation and renewed confirmation.
 - Generate candidate dbt Gold models, enforced `schema.yml` contracts, and Lightdash-compatible semantic YAML.
 - Run isolated validation checks, including nullability and grain uniqueness where applicable.
+- Generate a deterministic **BA-First Verification Report** (`READY_FOR_DECISION` / `REVIEW_RECOMMENDED` / `BLOCKED_DO_NOT_USE`) with independent baseline reconciliation, excluded non-completed order impact, SCD Type 2 attribution shift, and static HTML/JSON/Markdown exports.
 - Assemble an auditable change bundle with review context and rollback guidance.
 
 **Deliverable:** A proposed analytics change supported by artifacts and validation evidence; **not** an unreviewed production deployment.
 
-**Core implementation:** [`services/sql_validator.py`](services/sql_validator.py), [`services/sql_repair.py`](services/sql_repair.py), [`services/dbt_asset_builder.py`](services/dbt_asset_builder.py), [`services/dbt_validator.py`](services/dbt_validator.py), [`services/release_orchestrator.py`](services/release_orchestrator.py).
+**Core implementation:** [`services/sql_validator.py`](services/sql_validator.py), [`services/sql_repair.py`](services/sql_repair.py), [`services/verification_report.py`](services/verification_report.py), [`services/dbt_asset_builder.py`](services/dbt_asset_builder.py), [`services/dbt_validator.py`](services/dbt_validator.py), [`services/release_orchestrator.py`](services/release_orchestrator.py).
 
 ### Design principles
 
@@ -229,7 +230,7 @@ Open the [Streamlit Workbench POC](https://hsedemo.streamlit.app/) and follow ei
 | Tab | Demonstrates | Evidence / caveat |
 |---|---|---|
 | **1. Governance Timeline** | Prebuilt dbt/SCD2, quarantine, and semantic-drift scenarios | Day 0/5/10/15/20 reference snapshots; live re-runs require Neon/dbt configuration |
-| **2. Explore & Security Gate** | Evidence-based consultation, candidate SQL, AST checks, bounded repair, read-only preview | Exposes SQL and validation results rather than trusting the narrative alone |
+| **2. Explore & Security Gate** | Sidebar **Before (Ungoverned AI) vs. After (Governed)** demo toggle, evidence-based consultation with **BA Verification Report** (HTML/JSON export), candidate SQL, AST checks, bounded repair, read-only preview | Exposes SQL, independent baseline reconciliation, and SCD2 attribution shifts rather than trusting the narrative alone |
 | **3. Build** | Candidate dbt SQL, enforced schema contract, isolated validation | Generated models require engineering review before adoption |
 | **4. BI Semantic Layer** | Lightdash-compatible YAML and adapter status | Other BI formats are architectural extension points, not implemented adapters |
 | **5. Review & Release** | Review bundle, semantic gap backlog, allowlisted source-ingestion proposal | Remote GitHub Draft PR automation is not implemented in the reviewed branch |
@@ -354,6 +355,8 @@ streamlit run examples/workbench_demo.py
 
 ```bash
 pytest -v \
+  tests/test_verification_report.py \
+  tests/test_workbench_before_demo.py \
   tests/test_workbench_demo_contracts.py \
   tests/test_dbt_and_lightdash_builders.py \
   tests/test_langfuse_tracer.py \
